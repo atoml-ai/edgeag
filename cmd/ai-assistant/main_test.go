@@ -3,13 +3,23 @@ package main
 import (
 	"testing"
 
+	"edgeag/internal/config"
+
 	"github.com/gin-gonic/gin"
 )
 
 func TestSetupRouter_RegistersWorkspaceEndpoints(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	r := setupRouter("http://127.0.0.1:20060", "")
+	cfg := config.DefaultConfig()
+	cfg.Centag.URL = "http://127.0.0.1:20060"
+	manager := config.NewManager(t.TempDir() + "/config.yaml")
+	if err := manager.Load(); err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	_ = manager.Update(cfg)
+
+	r := setupRouter(cfg, manager, gin.TestMode)
 	if r == nil {
 		t.Fatal("expected router, got nil")
 	}
@@ -25,6 +35,7 @@ func TestSetupRouter_RegistersWorkspaceEndpoints(t *testing.T) {
 		{method: "PUT", path: "/api/v1/pc-agent/workspaces/:id"},
 		{method: "DELETE", path: "/api/v1/pc-agent/workspaces/:id"},
 		{method: "GET", path: "/api/v1/pc-agent/workspaces/:id/files"},
+		{method: "GET", path: "/api/v1/pc-agent/config"},
 	}
 
 	for _, tc := range testCases {

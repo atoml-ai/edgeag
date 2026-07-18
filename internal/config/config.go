@@ -13,14 +13,21 @@ type Manager struct {
 	mu       sync.RWMutex
 	config   *Config
 	loader   *Loader
+	filePath string
 	onChange []func(*Config)
 }
 
 // NewManager 创建配置管理器
 func NewManager(filePath string) *Manager {
 	return &Manager{
-		loader: NewLoader(filePath),
+		loader:   NewLoader(filePath),
+		filePath: filePath,
 	}
+}
+
+// FilePath 返回配置文件路径（可能尚未存在）
+func (m *Manager) FilePath() string {
+	return m.filePath
 }
 
 // Load 加载配置
@@ -44,14 +51,29 @@ func (m *Manager) Get() *Config {
 	return m.config
 }
 
-// GetProxyClaw 获取 ProxyClaw 配置
-func (m *Manager) GetProxyClaw() *ProxyClawConfig {
+// GetCentag 获取 centag 配置
+func (m *Manager) GetCentag() *CentagConfig {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if m.config == nil {
 		return nil
 	}
-	return &m.config.ProxyClaw
+	return &m.config.Centag
+}
+
+// GetProxyClaw 获取 ProxyClaw 配置（历史别名，等同 GetCentag）
+func (m *Manager) GetProxyClaw() *ProxyClawConfig {
+	return m.GetCentag()
+}
+
+// GetReliability 获取可靠性配置
+func (m *Manager) GetReliability() *ReliabilityConfig {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.config == nil {
+		return nil
+	}
+	return &m.config.Reliability
 }
 
 // GetAgent 获取 Agent 配置
@@ -99,13 +121,13 @@ func (m *Manager) Update(config *Config) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	normalizeCentag(config)
 	if err := m.loader.Save(config); err != nil {
 		return fmt.Errorf("save config: %w", err)
 	}
 
 	m.config = config
 
-	// 通知所有监听者
 	for _, fn := range m.onChange {
 		fn(config)
 	}
@@ -120,8 +142,8 @@ func (m *Manager) OnChange(fn func(*Config)) {
 	m.onChange = append(m.onChange, fn)
 }
 
-// SetProxyClawURL 设置 ProxyClaw URL
-func (m *Manager) SetProxyClawURL(url string) error {
+// SetCentagURL 设置 centag URL
+func (m *Manager) SetCentagURL(url string) error {
 	m.mu.Lock()
 	config := m.config
 	m.mu.Unlock()
@@ -130,12 +152,17 @@ func (m *Manager) SetProxyClawURL(url string) error {
 		return ErrConfigNotLoaded
 	}
 
-	config.ProxyClaw.URL = url
+	config.Centag.URL = url
 	return m.Update(config)
 }
 
-// SetProxyClawAPIKey 设置 ProxyClaw API Key
-func (m *Manager) SetProxyClawAPIKey(apiKey string) error {
+// SetProxyClawURL 历史别名
+func (m *Manager) SetProxyClawURL(url string) error {
+	return m.SetCentagURL(url)
+}
+
+// SetCentagAPIKey 设置 centag API Key
+func (m *Manager) SetCentagAPIKey(apiKey string) error {
 	m.mu.Lock()
 	config := m.config
 	m.mu.Unlock()
@@ -144,6 +171,11 @@ func (m *Manager) SetProxyClawAPIKey(apiKey string) error {
 		return ErrConfigNotLoaded
 	}
 
-	config.ProxyClaw.APIKey = apiKey
+	config.Centag.APIKey = apiKey
 	return m.Update(config)
+}
+
+// SetProxyClawAPIKey 历史别名
+func (m *Manager) SetProxyClawAPIKey(apiKey string) error {
+	return m.SetCentagAPIKey(apiKey)
 }

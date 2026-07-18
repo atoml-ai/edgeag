@@ -13,7 +13,9 @@ func TestDefaultConfig(t *testing.T) {
 	cfg := DefaultConfig()
 
 	assert.NotNil(t, cfg)
-	assert.Equal(t, DefaultProxyClawURL, cfg.ProxyClaw.URL)
+	assert.Equal(t, DefaultCentagURL, cfg.Centag.URL)
+	assert.Equal(t, DefaultProxyMode, cfg.Centag.ProxyMode)
+	assert.Equal(t, cfg.Centag.URL, cfg.ProxyClaw.URL)
 	assert.Equal(t, DefaultModel, cfg.Agent.DefaultModel)
 	assert.Equal(t, DefaultMaxTurns, cfg.Agent.MaxTurns)
 	assert.Equal(t, DefaultAgentTimeout, cfg.Agent.Timeout)
@@ -92,7 +94,7 @@ func TestManager_SetProxyClawURL(t *testing.T) {
 	assert.NoError(t, err)
 
 	cfg := manager.Get()
-	assert.Equal(t, "http://localhost:8080", cfg.ProxyClaw.URL)
+	assert.Equal(t, "http://localhost:8080", cfg.Centag.URL)
 }
 
 func TestManager_SetProxyClawAPIKey(t *testing.T) {
@@ -113,7 +115,7 @@ func TestManager_SetProxyClawAPIKey(t *testing.T) {
 	assert.NoError(t, err)
 
 	cfg := manager.Get()
-	assert.Equal(t, "test-key", cfg.ProxyClaw.APIKey)
+	assert.Equal(t, "test-key", cfg.Centag.APIKey)
 }
 
 func TestManager_OnChange(t *testing.T) {
@@ -158,7 +160,8 @@ func TestManager_GetProxyClaw(t *testing.T) {
 
 	proxyclaw := manager.GetProxyClaw()
 	assert.NotNil(t, proxyclaw)
-	assert.Equal(t, DefaultProxyClawURL, proxyclaw.URL)
+	assert.Equal(t, DefaultCentagURL, proxyclaw.URL)
+	assert.Equal(t, manager.GetCentag().URL, proxyclaw.URL)
 }
 
 func TestManager_GetAgent(t *testing.T) {
@@ -235,10 +238,11 @@ func TestManager_GetExtensions(t *testing.T) {
 
 func TestConfigTypes(t *testing.T) {
 	cfg := &Config{
-		ProxyClaw: ProxyClawConfig{
-			URL:     "http://localhost:20060",
-			APIKey:  "test-key",
-			Timeout: 30 * time.Second,
+		Centag: CentagConfig{
+			URL:       "http://localhost:20060",
+			APIKey:    "test-key",
+			Timeout:   30 * time.Second,
+			ProxyMode: "transparent",
 		},
 		Agent: AgentConfig{
 			DefaultModel: DefaultModel,
@@ -261,12 +265,65 @@ func TestConfigTypes(t *testing.T) {
 			Paths:   []string{"~/.edgeag/extensions/"},
 		},
 	}
+	normalizeCentag(cfg)
 
-	assert.Equal(t, "http://localhost:20060", cfg.ProxyClaw.URL)
-	assert.Equal(t, "test-key", cfg.ProxyClaw.APIKey)
+	assert.Equal(t, "http://localhost:20060", cfg.Centag.URL)
+	assert.Equal(t, "test-key", cfg.Centag.APIKey)
+	assert.Equal(t, cfg.Centag.URL, cfg.ProxyClaw.URL)
 	assert.Equal(t, DefaultModel, cfg.Agent.DefaultModel)
 	assert.Equal(t, 30, cfg.Agent.MaxTurns)
 	assert.Equal(t, "sequential", cfg.Tools.ExecutionMode)
 	assert.True(t, cfg.Compaction.Enabled)
 	assert.True(t, cfg.Extensions.Enabled)
+}
+
+func TestNormalizeCentag_ClampsShortTimeoutAndLegacyModel(t *testing.T) {
+	cfg := &Config{
+		Centag: CentagConfig{
+			URL:     "http://127.0.0.1:20060",
+			Timeout: 30 * time.Second,
+		},
+		Agent: AgentConfig{
+			DefaultModel: "pipeline.direct-backend",
+			Timeout:      DefaultAgentTimeout,
+		},
+	}
+	normalizeCentag(cfg)
+	assert.Equal(t, DefaultCentagTimeout, cfg.Centag.Timeout)
+	assert.Equal(t, DefaultModel, cfg.Agent.DefaultModel)
+	assert.Equal(t, DefaultProxyMode, cfg.Centag.ProxyMode)
+}
+
+func TestApplyEnvOverrides(t *testing.T) {
+	t.Setenv("CENTAG_URL", "http://centag.example:20060")
+	t.Setenv("CENTAG_PROXY_MODE", "transparent")
+	t.Setenv("CENTAG_PIPELINE_ID", "coding-agent")
+	t.Setenv("EDGEAG_MAX_TURNS", "12")
+	t.Setenv("EDGEAG_AGENT_TIMEOUT", "120")
+	t.Setenv("EDGEAG_LLM_MAX_RETRIES", "3")
+
+	cfg := DefaultConfig()
+	ApplyEnvOverrides(cfg)
+
+	assert.Equal(t, "http://centag.example:20060", cfg.Centag.URL)
+	assert.Equal(t, "transparent", cfg.Centag.ProxyMode)
+	assert.Equal(t, "coding-agent", cfg.Centag.PipelineID)
+	assert.Equal(t, 12, cfg.Agent.MaxTurns)
+	assert.Equal(t, 120*time.Second, cfg.Agent.Timeout)
+	assert.Equal(t, 3, cfg.Reliability.LLMMaxRetries)
+}
+
+func TestLoadLegacyProxyClawYAML(t *testing.T) {
+	tmpDir := t.TempDir()
+	path := filepath.Join(tmpDir, "config.yaml")
+	content := []byte("proxyclaw:\n  url: http://legacy:20060\n")
+	if err := os.WriteFile(path, content, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	loader := NewLoader(path)
+	cfg, err := loader.Load()
+	assert.NoError(t, err)
+	assert.Equal(t, "http://legacy:20060", cfg.Centag.URL)
+	assert.Equal(t, DefaultProxyMode, cfg.Centag.ProxyMode)
 }

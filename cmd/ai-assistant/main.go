@@ -5,47 +5,64 @@ import (
 	"os"
 	"strings"
 
+	"edgeag/internal/config"
 	"edgeag/internal/handler"
 	"edgeag/internal/workspace"
 
 	"github.com/gin-gonic/gin"
 )
 
-// AI Assistant 是 edgeag 的 HTTP 服务入口，提供 Web 前端和 Agent API。
+// AI Assistant 是 edgeag 的 HTTP 服务入口：centag 的瘦 Agent 客户端。
 //
-// 它通过 OpenAI 协议（HTTP/SSE）调用 centag 的 /v1/chat/completions 接口
-// 获取 LLM 能力，并在本地执行工具调用（bash/read_file/write_file 等），
-// 构成完整的 Agent Loop。
+// 通过 OpenAI 协议调用 centag /v1/chat/completions，本地执行工具与 Agent Loop。
+// 策略（proxy_mode / pipeline）由 centag 集中管理，本服务透传策略头。
 //
-// 配置（环境变量）：
-//   - CENTAG_URL：centag 服务地址，默认 http://127.0.0.1:20060
-//   - AI_ASSISTANT_PORT：本服务监听端口，默认 20070
-//   - AI_ASSISTANT_MODE：gin 模式，默认 release
-//   - STATIC_PATH：前端静态文件目录，默认 ./web/static
+// 配置优先级：环境变量 > YAML(~/.edgeag/config.yaml) > 默认值
+//
+// 常用环境变量：
+//   - CENTAG_URL：centag 地址（兼容 PROXYCLAW_URL）
+//   - CENTAG_PROXY_MODE / CENTAG_PIPELINE_ID：默认策略
+//   - EDGEAG_PORT / AI_ASSISTANT_PORT：监听端口，默认 20070
+//   - EDGEAG_MODE / AI_ASSISTANT_MODE：gin 模式
+//   - EDGEAG_AGENT_TIMEOUT / EDGEAG_TOOL_TIMEOUT：超时（秒）
+//   - STATIC_PATH：前端静态目录
 func main() {
-	baseURL := os.Getenv("CENTAG_URL")
-	if baseURL == "" {
-		baseURL = "http://127.0.0.1:20060"
+	cfgPath := config.DefaultConfigPath()
+	cfgManager := config.NewManager(cfgPath)
+	if err := cfgManager.Load(); err != nil {
+		log.Fatalf("load config: %v", err)
 	}
-	port := os.Getenv("AI_ASSISTANT_PORT")
+	cfg := cfgManager.Get()
+
+	port := firstEnv("EDGEAG_PORT", "AI_ASSISTANT_PORT")
 	if port == "" {
 		port = "20070"
 	}
-	mode := os.Getenv("AI_ASSISTANT_MODE")
+	mode := firstEnv("EDGEAG_MODE", "AI_ASSISTANT_MODE")
 	if mode == "" {
 		mode = "release"
 	}
 
-	r := setupRouter(baseURL, mode)
+	r := setupRouter(cfg, cfgManager, mode)
 
-	handler.GetLogger().Printf("[edgeag] starting on :%s", port)
+	handler.GetLogger().Printf("[edgeag] config_path=%s (env > yaml > defaults)", cfgPath)
+	handler.GetLogger().Printf("[edgeag] starting on :%s centag=%s proxy_mode=%s model=%s llm_timeout=%s agent_timeout=%s tool_timeout=%s",
+		port, cfg.Centag.URL, cfg.Centag.ProxyMode, cfg.Agent.DefaultModel,
+		cfg.Centag.Timeout, cfg.Agent.Timeout, cfg.Tools.Timeout)
 	if err := r.Run(":" + port); err != nil {
 		log.Fatalf("failed to start server: %v", err)
 	}
 }
 
-// detectStaticDir 检测前端静态文件目录。
-// 优先级：STATIC_PATH 环境变量 > ./web/static > ./static > ./bin/static
+func firstEnv(keys ...string) string {
+	for _, k := range keys {
+		if v := os.Getenv(k); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 func detectStaticDir() string {
 	if v := os.Getenv("STATIC_PATH"); v != "" {
 		if _, err := os.Stat(v); err == nil {
@@ -60,11 +77,10 @@ func detectStaticDir() string {
 	return ""
 }
 
-func setupRouter(baseURL, mode string) *gin.Engine {
+func setupRouter(cfg *config.Config, cfgManager *config.Manager, mode string) *gin.Engine {
 	gin.SetMode(mode)
 	r := gin.Default()
 
-	// CORS 中间件
 	r.Use(func(c *gin.Context) {
 		c.Header("Access-Control-Allow-Origin", "*")
 		c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
@@ -77,8 +93,10 @@ func setupRouter(baseURL, mode string) *gin.Engine {
 	})
 
 	h := handler.NewPCAgentHandler()
-	h.SetBaseURL(baseURL)
+	h.SetConfig(cfg)
 	h.SetAllowWriteTools(true)
+
+	configHandler := handler.NewConfigHandler(cfgManager)
 
 	workspaceStore := workspace.NewStore("./workspaces.json")
 	if err := workspaceStore.Load(); err != nil {
@@ -86,12 +104,8 @@ func setupRouter(baseURL, mode string) *gin.Engine {
 	}
 	workspaceHandler := handler.NewWorkspaceHandler(workspaceStore)
 
-	// 健康检查
-	r.GET("/healthz", func(c *gin.Context) {
-		c.JSON(200, gin.H{"status": "ok"})
-	})
+	r.GET("/healthz", h.Healthz)
 
-	// AI 助手会话管理 API
 	api := r.Group("/api/v1/pc-agent")
 	{
 		api.GET("/sessions", h.ListSessions)
@@ -101,6 +115,10 @@ func setupRouter(baseURL, mode string) *gin.Engine {
 		api.GET("/events/:id", h.Events)
 		api.POST("/sessions/:id/confirm", h.ConfirmTool)
 
+		api.GET("/config", configHandler.GetConfig)
+		api.PUT("/config", configHandler.UpdateConfig)
+		api.POST("/config/reset", configHandler.ResetConfig)
+
 		api.GET("/workspaces", workspaceHandler.ListWorkspaces)
 		api.GET("/workspaces/:id", workspaceHandler.GetWorkspace)
 		api.POST("/workspaces", workspaceHandler.CreateWorkspace)
@@ -109,7 +127,6 @@ func setupRouter(baseURL, mode string) *gin.Engine {
 		api.GET("/workspaces/:id/files", workspaceHandler.GetWorkspaceFiles)
 	}
 
-	// 静态前端页面
 	if staticDir := detectStaticDir(); staticDir != "" {
 		r.Static("/static", staticDir)
 
