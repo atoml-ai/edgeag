@@ -1,77 +1,79 @@
-# AI Assistant 配置说明
+# edgeag 配置说明
 
 ## 配置文件
 
-配置文件默认为 `~/.ai-assistant/config.yaml`，首次启动时自动创建并写入默认值。
+默认路径：`~/.edgeag/config.yaml`（若不存在则兼容 `~/.ai-assistant/config.yaml`）。
+
+优先级：**环境变量 > YAML > 默认值**。
 
 ## 配置项
 
-### proxyclaw
+### centag
 
-ProxyClaw 后端连接配置。
+上游 LLM 网关（centag）连接与策略。YAML 键 `centag` 为首选，旧键 `proxyclaw` 仍可读取。
 
 | 字段 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
-| `url` | string | `http://127.0.0.1:20060` | ProxyClaw 服务地址 |
-| `api_key` | string | — | API Key（可选，用于认证） |
-| `timeout` | duration | `30s` | 单次 LLM 请求超时 |
+| `url` | string | `http://127.0.0.1:20060` | centag 服务地址 |
+| `api_key` | string | — | API Key（可选） |
+| `timeout` | duration | `5m` | 单次 LLM HTTP 超时（多轮工具场景建议 ≥2m；配置低于 2m 时会自动抬升到 5m） |
+| `proxy_mode` | string | `transparent` | 默认 `X-Proxy-Mode`（瘦客户端推荐 transparent） |
+| `pipeline_id` | string | — | 可选 `X-Pipeline-ID` 强绑定 |
+
+> `transparent`：不替换客户端 system，适合 edgeag 本地 workspace 上下文。  
+> 需要服务端人设时再切 `#d` / 指定 pipeline（注意可能替换 system）。
 
 ### agent
 
-Agent 行为配置。
-
 | 字段 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
-| `default_model` | string | `gpt-4` | 默认模型名称 |
-| `max_turns` | int | `30` | Agent Loop 最大轮次，防止死循环 |
+| `default_model` | string | `default` | 默认模型名；透明模式下勿用 `pipeline.direct-backend`（会覆盖为直连模板） |
+| `max_turns` | int | `30` | Agent Loop 最大轮次 |
 | `timeout` | duration | `600s` | 单次 Prompt 超时 |
+| `max_tokens` | int | `0` | LLM 响应 max tokens，0 表示上游默认 |
 
 ### tools
 
-工具执行配置。
+| 字段 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `execution_mode` | string | `parallel` | `sequential` / `parallel`（parallel 仅对「整批只读工具」生效；含写工具时自动顺序） |
+| `max_parallel` | int | `5` | 并行上限 |
+| `timeout` | duration | `60s` | 单个工具（如 bash）超时 |
+
+执行路径说明见 [execution-modes.md](./execution-modes.md)（本机工具 vs Pi 沙箱）。
+
+### reliability
 
 | 字段 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
-| `execution_mode` | string | `sequential` | 工具执行模式：`sequential`（顺序）/ `parallel`（并行） |
-| `max_parallel` | int | `5` | 并行执行时最大并发数 |
-| `timeout` | duration | `30s` | 单个工具执行超时 |
+| `llm_max_retries` | int | `2` | 可重试错误最大重试次数 |
+| `llm_retry_backoff` | duration | `500ms` | 初始退避（指数增长） |
 
-### compaction
+### compaction / extensions
 
-上下文压缩配置。当 Token 估算超过阈值时自动压缩旧消息。
-
-| 字段 | 类型 | 默认值 | 说明 |
-|------|------|--------|------|
-| `enabled` | bool | `true` | 是否启用压缩 |
-| `max_tokens` | int | `128000` | 最大 Token 数 |
-| `threshold` | float | `0.8` | 压缩触发阈值（Token 使用率） |
-| `preserve_recent` | int | `10` | 保留最近 N 条消息不被压缩 |
-
-### extensions
-
-扩展系统配置。
-
-| 字段 | 类型 | 默认值 | 说明 |
-|------|------|--------|------|
-| `enabled` | bool | `true` | 是否启用扩展 |
-| `paths` | []string | `["~/.ai-assistant/extensions/", ".ai-assistant/extensions/"]` | 扩展搜索路径 |
+见历史说明；行为未变。
 
 ## 默认配置示例
 
 ```yaml
-proxyclaw:
+centag:
   url: http://127.0.0.1:20060
-  timeout: 30s
+  timeout: 5m
+  proxy_mode: transparent
 
 agent:
-  default_model: gpt-4
+  default_model: pipeline.direct-backend
   max_turns: 30
   timeout: 600s
 
 tools:
   execution_mode: sequential
   max_parallel: 5
-  timeout: 30s
+  timeout: 60s
+
+reliability:
+  llm_max_retries: 2
+  llm_retry_backoff: 500ms
 
 compaction:
   enabled: true
@@ -82,16 +84,41 @@ compaction:
 extensions:
   enabled: true
   paths:
-    - ~/.ai-assistant/extensions/
-    - .ai-assistant/extensions/
+    - ~/.edgeag/extensions/
+    - .edgeag/extensions/
 ```
 
 ## 环境变量
 
-部分配置可通过环境变量覆盖：
-
 | 环境变量 | 对应配置项 |
 |----------|-----------|
-| `PROXYCLAW_URL` | `proxyclaw.url` |
-| `PROXYCLAW_API_KEY` | `proxyclaw.api_key` |
-| `AI_ASSISTANT_MODEL` | `agent.default_model` |
+| `CENTAG_URL` / `PROXYCLAW_URL` | `centag.url` |
+| `CENTAG_API_KEY` / `PROXYCLAW_API_KEY` | `centag.api_key` |
+| `CENTAG_PROXY_MODE` | `centag.proxy_mode` |
+| `CENTAG_PIPELINE_ID` | `centag.pipeline_id` |
+| `CENTAG_TIMEOUT` / `EDGEAG_CENTAG_TIMEOUT` | `centag.timeout`（秒） |
+| `EDGEAG_MODEL` / `AI_ASSISTANT_MODEL` | `agent.default_model` |
+| `EDGEAG_MAX_TURNS` | `agent.max_turns` |
+| `EDGEAG_AGENT_TIMEOUT` | `agent.timeout`（秒） |
+| `EDGEAG_TOOL_TIMEOUT` | `tools.timeout`（秒） |
+| `EDGEAG_LLM_MAX_RETRIES` | `reliability.llm_max_retries` |
+| `EDGEAG_LLM_RETRY_BACKOFF_MS` | `reliability.llm_retry_backoff`（毫秒） |
+| `EDGEAG_PORT` / `AI_ASSISTANT_PORT` | 监听端口 |
+| `EDGEAG_MODE` / `AI_ASSISTANT_MODE` | gin 模式 |
+
+## 健康检查
+
+`GET /healthz` 返回：
+
+```json
+{
+  "status": "ok",
+  "centag": {
+    "url": "http://127.0.0.1:20060",
+    "proxy_mode": "transparent",
+    "reachable": true
+  }
+}
+```
+
+centag 不可达时 `status` 为 `degraded`，`reachable` 为 `false`（HTTP 仍为 200，便于探活本机进程）。

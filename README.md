@@ -85,19 +85,22 @@ go run ./cmd/tui -server http://192.168.1.100:20070
 
 ## Configuration
 
-Configuration file: `~/.edgeag/config.yaml` (auto-generated on first run)
+Configuration file: `~/.edgeag/config.yaml`  
+Priority: **env > YAML > defaults**. See [docs/configuration.md](docs/configuration.md) and [docs/thin-agent-optimization.md](docs/thin-agent-optimization.md).
 
 ```yaml
 centag:
   url: http://127.0.0.1:20060
+  proxy_mode: transparent   # thin-client default; strategy lives in centag
 agent:
-  default_model: gpt-4
+  default_model: pipeline.direct-backend
   max_turns: 30
+  timeout: 600s
 tools:
   execution_mode: sequential
-compaction:
-  enabled: true
-  max_tokens: 128000
+  timeout: 60s
+reliability:
+  llm_max_retries: 2
 ```
 
 ### Environment Variables
@@ -105,6 +108,8 @@ compaction:
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `CENTAG_URL` | `http://127.0.0.1:20060` | centag server URL |
+| `CENTAG_PROXY_MODE` | `transparent` | default `X-Proxy-Mode` |
+| `CENTAG_PIPELINE_ID` | — | optional pipeline binding |
 | `EDGEAG_PORT` | `20070` | HTTP server port |
 | `EDGEAG_MODE` | `release` | gin mode (debug/release) |
 
@@ -153,10 +158,13 @@ GOOS=linux GOARCH=amd64 go build -o bin/edgeag-linux ./cmd/edgeag
 
 ## Relationship with centag
 
-- **centag**: Standard OpenAI-compatible proxy server, provides `/v1/chat/completions` API
-- **edgeag**: Lightweight client that consumes centag's capabilities via standard HTTP API
+- **centag**: Strategy plane — proxy modes, pipelines, routing, cache, billing
+- **edgeag**: Thin agent client — owns local Agent Loop + tools + UX; forwards strategy headers
 
-Both components communicate only through standard HTTP protocols - no code coupling.
+They communicate only via OpenAI-compatible HTTP (`/v1/chat/completions`) — no code coupling.
+Default mode is `transparent` so edgeag keeps workspace system context; switch modes/pipelines on centag without rebuilding edgeag.
+
+Local tools vs Pi sandbox: see [docs/execution-modes.md](docs/execution-modes.md).
 
 ## License
 
