@@ -199,6 +199,37 @@ build() {
     esac
 }
 
+# ── 构建前端 ──────────────────────────────────────────────────────────────────
+
+webui() {
+    local webui_dir="$PROJECT_ROOT/web"
+
+    if [ ! -f "$webui_dir/package.json" ]; then
+        print_error "web/package.json not found"
+        exit 1
+    fi
+
+    print_info "Building webui..."
+    cd "$webui_dir"
+
+    if [ ! -d "node_modules" ]; then
+        print_info "Installing npm dependencies..."
+        if ! npm install; then
+            print_error "npm install failed"
+            exit 1
+        fi
+    fi
+
+    if npm run build; then
+        print_success "Webui built: $webui_dir/static/"
+    else
+        print_error "Webui build failed"
+        exit 1
+    fi
+
+    cd "$PROJECT_ROOT"
+}
+
 # ── 运行 ──────────────────────────────────────────────────────────────────────
 
 run() {
@@ -213,7 +244,6 @@ run() {
                 build http
             fi
             print_info "Starting edgeag HTTP server on port $port..."
-            print_info "Connecting to centag: $centag_url"
             echo ""
             echo -e "${GREEN}API Endpoint:${NC} http://127.0.0.1:$port"
             echo -e "${GREEN}Health Check:${NC} http://127.0.0.1:$port/healthz"
@@ -246,6 +276,14 @@ run() {
             exit 1
             ;;
     esac
+}
+
+# ── 调试（构建 + 运行）─────────────────────────────────────────────────────────
+
+debug() {
+    local target="${1:-http}"
+    build "$target"
+    run "$target"
 }
 
 # ── 停止 ──────────────────────────────────────────────────────────────────────
@@ -403,7 +441,9 @@ show_short_help() {
     # ── 快速开始 ──
     echo -e "  ${CYAN}── 快速开始 ──────────────────────────────────────────${NC}"
     echo -e "  ${GREEN}build${NC}    <all|http|tui>           构建项目"
+    echo -e "  ${GREEN}webui${NC}                            构建前端 WebUI"
     echo -e "  ${GREEN}run${NC}      <http|tui|daemon>        运行服务"
+    echo -e "  ${GREEN}debug${NC}    <http|tui>                构建并运行（调试用）"
     echo -e "  ${GREEN}test${NC}                             运行测试"
     echo ""
 
@@ -444,6 +484,29 @@ show_command_help() {
             echo "  ./start.sh build          # 构建所有"
             echo "  ./start.sh build http     # 仅构建HTTP服务器"
             echo "  ./start.sh build tui      # 仅构建TUI客户端"
+            ;;
+        webui)
+            echo -e "${GREEN}构建前端 WebUI${NC}"
+            echo ""
+            echo "用法: ./start.sh webui"
+            echo ""
+            echo "构建 web/ 目录下的 Vue 前端项目，输出到 web/static/"
+            echo ""
+            echo "示例:"
+            echo "  ./start.sh webui          # 构建前端"
+            ;;
+        debug)
+            echo -e "${GREEN}调试命令（构建 + 运行）${NC}"
+            echo ""
+            echo "用法: ./start.sh debug [target]"
+            echo ""
+            echo "目标:"
+            echo "  http   - 构建并运行HTTP服务器（默认）"
+            echo "  tui    - 构建并运行TUI客户端"
+            echo ""
+            echo "示例:"
+            echo "  ./start.sh debug          # 构建并运行HTTP服务器"
+            echo "  ./start.sh debug tui      # 构建并运行TUI客户端"
             ;;
         run)
             echo -e "${GREEN}运行命令${NC}"
@@ -518,6 +581,11 @@ main() {
             build "${1:-all}"
             ;;
 
+        # ── 构建前端 ─────────────────────────────────────────────────
+        webui)
+            webui
+            ;;
+
         # ── 运行 ─────────────────────────────────────────────────────
         run)
             local target="${1:-http}"
@@ -543,6 +611,11 @@ main() {
             done
             
             run "$target" "$port" "$centag_url"
+            ;;
+
+        # ── 调试（构建 + 运行）──────────────────────────────────────
+        debug)
+            debug "${1:-http}"
             ;;
 
         # ── 停止 ─────────────────────────────────────────────────────

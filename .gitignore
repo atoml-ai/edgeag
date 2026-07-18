@@ -34,3 +34,7 @@ config.yaml
 *.db
 *.sqlite
 logs/
+
+# Web frontend build output
+web/static/
+web/node_modules/
