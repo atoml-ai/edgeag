@@ -43,8 +43,7 @@ edgeag/
 │   ├── config/              # Configuration management
 │   ├── extensions/          # Extension system
 │   ├── skills/              # Skills system (SKILL.md parsing)
-│   ├── handler/             # HTTP handlers (SSE events, permissions)
-│   └── toolExecutor/        # Tool execution infrastructure
+│   └── handler/             # HTTP handlers (SSE events, permissions)
 ├── go.mod
 ├── go.sum
 ├── Makefile
