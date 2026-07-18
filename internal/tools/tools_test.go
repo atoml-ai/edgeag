@@ -244,15 +244,18 @@ func TestBashTool(t *testing.T) {
 		t.Errorf("expected 'hello\\n', got %q", result.Content)
 	}
 
-	// Test command with error
+	// Test command with non-zero exit: process ran; not a tool infrastructure fault
 	result, err = tool.Execute(context.Background(), map[string]any{
 		"command": "exit 1",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !result.IsError {
-		t.Error("expected error for failing command")
+	if result.IsError {
+		t.Error("non-zero exit should not set IsError (command executed)")
+	}
+	if result.ExitCode == nil || *result.ExitCode != 1 {
+		t.Errorf("expected ExitCode=1, got %v", result.ExitCode)
 	}
 }
 

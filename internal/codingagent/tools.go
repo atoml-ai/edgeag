@@ -18,9 +18,10 @@ type Tool interface {
 
 // ToolResult 工具执行结果
 type ToolResult struct {
-	Content string `json:"content"`
-	Details any    `json:"details,omitempty"`
-	IsError bool   `json:"is_error,omitempty"`
+	Content  string `json:"content"`
+	Details  any    `json:"details,omitempty"`
+	IsError  bool   `json:"is_error,omitempty"`  // 工具基础设施失败（超时、参数错误等）
+	ExitCode *int   `json:"exit_code,omitempty"` // 进程已执行时的退出码；非零≠工具故障
 }
 
 // ToolRegistry 工具注册表接口

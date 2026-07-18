@@ -52,16 +52,25 @@ func extractErrorMessage(data string) string {
 
 // HTTPBackendConfig HTTP LLM 后端配置
 type HTTPBackendConfig struct {
-	BaseURL string        // ProxyClaw 服务地址，如 http://127.0.0.1:20060
+	BaseURL string        // centag 服务地址，如 http://127.0.0.1:20060
 	APIPath string        // OpenAI 兼容路径，如 /v1/chat/completions
 	Token   string        // Bearer token（JWT）
 	Model   string        // 默认模型（空则使用请求中的 model）
 	Timeout time.Duration // HTTP 超时
+
+	// 策略头（由 centag 解释；edgeag 只透传）
+	ProxyMode  string // X-Proxy-Mode，默认 transparent
+	PipelineID string // X-Pipeline-ID
+	SessionID  string // X-Session-ID（与本地 session 对齐）
+	BackendID  string // X-Backend-ID（可选运维覆盖）
+
+	// 可靠性
+	MaxRetries   int           // 可重试错误最大次数（不含首次）
+	RetryBackoff time.Duration // 初始退避
 }
 
-// HTTPBackend 通过 OpenAI 协议（HTTP/SSE）访问 ProxyClaw 的 LLM 后端。
-// 它与 ProxyClaw 完全解耦：仅通过 20060 端口的 /v1/chat/completions 接口
-// 像访问普通大模型后端一样获取服务，支持 function calling（工具调用）与流式响应。
+// HTTPBackend 通过 OpenAI 协议（HTTP/SSE）访问 centag 的 LLM 后端。
+// 与 centag 仅通过 /v1/chat/completions 解耦通信，支持 function calling 与流式响应。
 type HTTPBackend struct {
 	cfg     HTTPBackendConfig
 	id      string
@@ -72,7 +81,6 @@ type HTTPBackend struct {
 // NewHTTPBackend 创建 HTTP LLM 后端
 func NewHTTPBackend(cfg HTTPBackendConfig) *HTTPBackend {
 	if cfg.APIPath == "" {
-		// 智能拼接：若 BaseURL 已以 /v1 结尾，APIPath 只需 /chat/completions
 		trimmed := strings.TrimRight(cfg.BaseURL, "/")
 		if strings.HasSuffix(trimmed, "/v1") {
 			cfg.APIPath = "/chat/completions"
@@ -83,10 +91,19 @@ func NewHTTPBackend(cfg HTTPBackendConfig) *HTTPBackend {
 	if cfg.Timeout == 0 {
 		cfg.Timeout = 5 * time.Minute
 	}
+	if cfg.ProxyMode == "" {
+		cfg.ProxyMode = "transparent"
+	}
+	if cfg.MaxRetries < 0 {
+		cfg.MaxRetries = 0
+	}
+	if cfg.RetryBackoff <= 0 {
+		cfg.RetryBackoff = 500 * time.Millisecond
+	}
 	return &HTTPBackend{
 		cfg:  cfg,
-		id:   "proxyclaw-http",
-		name: "ProxyClaw HTTP Backend",
+		id:   "centag-http",
+		name: "Centag HTTP Backend",
 	}
 }
 
@@ -101,6 +118,24 @@ func (b *HTTPBackend) SetToken(token string) {
 	b.cfg.Token = token
 }
 
+// SetSessionID 设置透传给 centag 的会话 ID
+func (b *HTTPBackend) SetSessionID(sessionID string) {
+	b.cfg.SessionID = sessionID
+}
+
+// SetStrategy 设置 centag 策略头
+func (b *HTTPBackend) SetStrategy(proxyMode, pipelineID string) {
+	if proxyMode != "" {
+		b.cfg.ProxyMode = proxyMode
+	}
+	b.cfg.PipelineID = pipelineID
+}
+
+// Strategy 返回当前策略配置副本
+func (b *HTTPBackend) Strategy() (proxyMode, pipelineID, sessionID string) {
+	return b.cfg.ProxyMode, b.cfg.PipelineID, b.cfg.SessionID
+}
+
 // SetLogFunc 设置日志回调
 func (b *HTTPBackend) SetLogFunc(fn func(format string, args ...any)) {
 	b.logFunc = fn
@@ -110,6 +145,45 @@ func (b *HTTPBackend) logf(format string, args ...any) {
 	if b.logFunc != nil {
 		b.logFunc(format, args...)
 	}
+}
+
+// applyStrategyHeaders 透传 centag 策略相关请求头
+func (b *HTTPBackend) applyStrategyHeaders(req *http.Request) {
+	if b.cfg.ProxyMode != "" {
+		req.Header.Set("X-Proxy-Mode", b.cfg.ProxyMode)
+	}
+	if b.cfg.PipelineID != "" {
+		req.Header.Set("X-Pipeline-ID", b.cfg.PipelineID)
+	}
+	if b.cfg.SessionID != "" {
+		req.Header.Set("X-Session-ID", b.cfg.SessionID)
+	}
+	if b.cfg.BackendID != "" {
+		req.Header.Set("X-Backend-ID", b.cfg.BackendID)
+	}
+}
+
+// Ping 探测 centag 是否可达（用于 healthz）
+func (b *HTTPBackend) Ping(ctx context.Context) error {
+	base := strings.TrimRight(b.cfg.BaseURL, "/")
+	url := base + "/v1/models"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return ClassifyTransportError(err)
+	}
+	if b.cfg.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+b.cfg.Token)
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return ClassifyTransportError(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 500 {
+		return ClassifyHTTPError(resp.StatusCode, "health probe failed")
+	}
+	return nil
 }
 
 func prefix(s string, n int) string {
@@ -130,6 +204,7 @@ func extractProxyMeta(header http.Header) *ProxyExecutionMeta {
 		return nil
 	}
 
+	bypass := header.Get("X-Pipeline-Bypass")
 	meta := &ProxyExecutionMeta{
 		Mode:             proxyMode,
 		PipelineID:       pipelineID,
@@ -138,8 +213,9 @@ func extractProxyMeta(header http.Header) *ProxyExecutionMeta {
 		ExecutorModel:    header.Get("X-Executor-Model"),
 		AuditorModel:     header.Get("X-Auditor-Model"),
 		OptimizerModel:   header.Get("X-Optimizer-Model"),
-		Bypass:           header.Get("X-Pipeline-Bypass"),
+		Bypass:           bypass,
 		BypassReason:     header.Get("X-Pipeline-Bypass-Reason"),
+		Degraded:         bypass != "" && bypass != "false" && bypass != "none",
 	}
 
 	if v := header.Get("X-Pipeline-Duration-Ms"); v != "" {
@@ -211,19 +287,20 @@ func tryParseProxyClawMetaEvent(data string) *ProxyExecutionMeta {
 	}
 
 	meta := &ProxyExecutionMeta{
-		Mode:              evt.Mode,
-		PipelineID:        evt.PipelineID,
+		Mode:               evt.Mode,
+		PipelineID:         evt.PipelineID,
 		PipelineDurationMs: evt.DurationMs,
-		BackendID:         evt.ExecutorBackend,
-		ExecutorModel:     evt.ExecutorModel,
-		AuditorModel:      evt.AuditorModel,
-		Bypass:            evt.Bypass,
-		BypassReason:      evt.BypassReason,
-		AuditPassed:       evt.AuditPassed,
-		AuditScore:        evt.AuditScore,
-		SelectedRoute:     evt.SelectedRoute,
-		RoutingStrategy:   evt.RoutingStrategy,
-		LastNode:          evt.LastNode,
+		BackendID:          evt.ExecutorBackend,
+		ExecutorModel:      evt.ExecutorModel,
+		AuditorModel:       evt.AuditorModel,
+		Bypass:             evt.Bypass,
+		BypassReason:       evt.BypassReason,
+		Degraded:           evt.Bypass != "" && evt.Bypass != "false" && evt.Bypass != "none",
+		AuditPassed:        evt.AuditPassed,
+		AuditScore:         evt.AuditScore,
+		SelectedRoute:      evt.SelectedRoute,
+		RoutingStrategy:    evt.RoutingStrategy,
+		LastNode:           evt.LastNode,
 	}
 
 	// 转换节点执行摘要
@@ -254,6 +331,7 @@ func tryParseProxyClawMetaEvent(data string) *ProxyExecutionMeta {
 
 // ChatCompletion 通过 OpenAI 协议调用 LLM，解析 SSE 流并转换为 LLMStreamEvent。
 // 支持文本增量（text_delta）与工具调用增量（tool_call_delta）。
+// 对连接失败 / 5xx / 超时等可重试错误，在流尚未开始前做有限次退避重试。
 func (b *HTTPBackend) ChatCompletion(ctx context.Context, req *LLMChatRequest) (<-chan LLMStreamEvent, error) {
 	model := req.Model
 	if model == "" {
@@ -263,7 +341,6 @@ func (b *HTTPBackend) ChatCompletion(ctx context.Context, req *LLMChatRequest) (
 		model = "default"
 	}
 
-	// 构建 OpenAI 兼容请求体
 	body := map[string]any{
 		"model":    model,
 		"messages": convertLLMMessagesToOpenAI(req.Messages),
@@ -298,44 +375,69 @@ func (b *HTTPBackend) ChatCompletion(ctx context.Context, req *LLMChatRequest) (
 	}
 
 	url := strings.TrimRight(b.cfg.BaseURL, "/") + b.cfg.APIPath
-	b.logf("request: url=%s model=%s token_len=%d token_prefix=%s tools=%d",
-		url, model, len(b.cfg.Token), prefix(b.cfg.Token, 10), len(req.Tools))
+	b.logf("request: url=%s model=%s proxy_mode=%s pipeline=%s session=%s tools=%d",
+		url, model, b.cfg.ProxyMode, b.cfg.PipelineID, b.cfg.SessionID, len(req.Tools))
 	b.logf("request body: %s", string(bodyBytes))
-	httpReq, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return nil, fmt.Errorf("new request: %w", err)
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Accept", "text/event-stream")
-	if b.cfg.Token != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+b.cfg.Token)
-	}
 
-	client := &http.Client{Timeout: b.cfg.Timeout}
-	resp, err := client.Do(httpReq)
-	if err != nil {
-		b.logf("HTTP call failed: %v", err)
-		return nil, fmt.Errorf("http call: %w", err)
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		respBody, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		b.logf("HTTP error status=%d body=%s", resp.StatusCode, string(respBody))
-		return nil, fmt.Errorf("api error (status %d): %s", resp.StatusCode, string(respBody))
-	}
-
-		b.logf("HTTP streaming response started, status=%d", resp.StatusCode)
-			b.logf("HTTP response headers: %v", resp.Header)
-
-		eventCh := make(chan LLMStreamEvent, 256)
-
-		// 提取 ProxyClaw 扩展元数据（标准 LLM 后端不返回这些头，返回 nil）
-		proxyMeta := extractProxyMeta(resp.Header)
-		if proxyMeta != nil {
-			b.logf("proxyclaw meta: mode=%s pipeline=%s duration_ms=%d cache_hit=%v",
-				proxyMeta.Mode, proxyMeta.PipelineID, proxyMeta.PipelineDurationMs, proxyMeta.CacheHit)
+	var resp *http.Response
+	backoff := b.cfg.RetryBackoff
+	attempts := b.cfg.MaxRetries + 1
+	for attempt := 0; attempt < attempts; attempt++ {
+		if attempt > 0 {
+			b.logf("retry attempt=%d/%d backoff=%s", attempt, b.cfg.MaxRetries, backoff)
+			select {
+			case <-ctx.Done():
+				return nil, ClassifyTransportError(ctx.Err())
+			case <-time.After(backoff):
+			}
+			backoff *= 2
 		}
+
+		httpReq, reqErr := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(bodyBytes))
+		if reqErr != nil {
+			return nil, fmt.Errorf("new request: %w", reqErr)
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		httpReq.Header.Set("Accept", "text/event-stream")
+		if b.cfg.Token != "" {
+			httpReq.Header.Set("Authorization", "Bearer "+b.cfg.Token)
+		}
+		b.applyStrategyHeaders(httpReq)
+
+		client := &http.Client{Timeout: b.cfg.Timeout}
+		resp, err = client.Do(httpReq)
+		if err != nil {
+			ae := ClassifyTransportError(err)
+			b.logf("HTTP call failed: %v", ae)
+			if attempt < b.cfg.MaxRetries && ae.Retryable {
+				continue
+			}
+			return nil, ae
+		}
+
+		if resp.StatusCode != http.StatusOK {
+			respBody, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			ae := ClassifyHTTPError(resp.StatusCode, string(respBody))
+			b.logf("HTTP error: %v", ae)
+			if attempt < b.cfg.MaxRetries && ae.Retryable {
+				continue
+			}
+			return nil, ae
+		}
+		break
+	}
+
+	b.logf("HTTP streaming response started, status=%d", resp.StatusCode)
+	b.logf("HTTP response headers: %v", resp.Header)
+
+	eventCh := make(chan LLMStreamEvent, 256)
+
+	proxyMeta := extractProxyMeta(resp.Header)
+	if proxyMeta != nil {
+		b.logf("centag meta: mode=%s pipeline=%s duration_ms=%d cache_hit=%v bypass=%s",
+			proxyMeta.Mode, proxyMeta.PipelineID, proxyMeta.PipelineDurationMs, proxyMeta.CacheHit, proxyMeta.Bypass)
+	}
 
 	go func() {
 		defer resp.Body.Close()

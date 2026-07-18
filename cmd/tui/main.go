@@ -1164,6 +1164,8 @@ func (m *model) handleAgentInternalEvent(evt codingagent.AgentEvent) {
 			style := "tool_result"
 			if evt.ToolResult.IsError {
 				style = "error"
+			} else if evt.ToolResult.ExitCode != nil && *evt.ToolResult.ExitCode != 0 {
+				style = "warn"
 			}
 			toolName := evt.ToolResult.ToolName
 			m.addLine(fmt.Sprintf("[%s] %s", toolName, content), style)

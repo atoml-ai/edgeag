@@ -37,7 +37,8 @@ type FunctionCall struct {
 // AgentOptions 代理选项
 type AgentOptions struct {
 	MaxTurns      int
-	ToolExecution string
+	ToolExecution string // "sequential"（默认）或 "parallel"（仅只读工具批可并行）
+	MaxParallel   int    // 并行上限，<=0 时默认 5
 	Model         string
 	MaxTokens     int // LLM 响应最大 token 数，0 表示使用默认值（建议设 8192 以上避免大文件截断）
 }

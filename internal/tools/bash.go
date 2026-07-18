@@ -14,10 +14,19 @@ import (
 
 type BashTool struct {
 	workspace string
+	timeout   time.Duration
 }
 
 func NewBashTool(workspace string) codingagent.Tool {
-	return &BashTool{workspace: workspace}
+	return NewBashToolWithTimeout(workspace, 60*time.Second)
+}
+
+// NewBashToolWithTimeout 创建带超时的 bash 工具
+func NewBashToolWithTimeout(workspace string, timeout time.Duration) codingagent.Tool {
+	if timeout <= 0 {
+		timeout = 60 * time.Second
+	}
+	return &BashTool{workspace: workspace, timeout: timeout}
 }
 
 func (t *BashTool) Name() string        { return "bash" }
@@ -52,7 +61,7 @@ func (t *BashTool) Execute(ctx context.Context, params map[string]any) (*codinga
 		return &codingagent.ToolResult{IsError: true, Content: fmt.Sprintf("workdir error: %v", err)}, nil
 	}
 
-	execCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	execCtx, cancel := context.WithTimeout(ctx, t.timeout)
 	defer cancel()
 
 	cmd := exec.CommandContext(execCtx, "sh", "-c", cmdStr)
@@ -64,12 +73,14 @@ func (t *BashTool) Execute(ctx context.Context, params map[string]any) (*codinga
 
 	if err := cmd.Run(); err != nil {
 		if execCtx.Err() != nil {
-			return &codingagent.ToolResult{IsError: true, Content: fmt.Sprintf("命令执行超时（60秒）：%s", cmdStr)}, nil
+			return &codingagent.ToolResult{IsError: true, Content: fmt.Sprintf("命令执行超时（%s）：%s", t.timeout, cmdStr)}, nil
 		}
 		if _, ok := err.(*exec.ExitError); ok {
+			// 进程已执行：非零退出是命令结果，不是工具基础设施故障。
+			code := cmd.ProcessState.ExitCode()
 			return &codingagent.ToolResult{
-				Content: fmt.Sprintf("exit code: %d\nstdout: %s\nstderr: %s", cmd.ProcessState.ExitCode(), strings.TrimSpace(stdout.String()), strings.TrimSpace(stderr.String())),
-				IsError: true,
+				Content:  fmt.Sprintf("exit code: %d\nstdout: %s\nstderr: %s", code, strings.TrimSpace(stdout.String()), strings.TrimSpace(stderr.String())),
+				ExitCode: &code,
 			}, nil
 		}
 		return &codingagent.ToolResult{IsError: true, Content: fmt.Sprintf("exec error: %v", err)}, nil

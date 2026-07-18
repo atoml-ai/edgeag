@@ -3,6 +3,7 @@ package codingagent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -206,7 +207,7 @@ func (a *Agent) Prompt(ctx context.Context, input string) error {
 	for turn = 0; turn < a.options.MaxTurns; turn++ {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return a.promptAbortedError(ctx.Err(), turn)
 		default:
 		}
 
@@ -222,6 +223,7 @@ func (a *Agent) Prompt(ctx context.Context, input string) error {
 
 		turnStartEvt := AgentEvent{
 			Type: EventTurnStart,
+			Turn: turn,
 			RouteInfo: &RouteInfo{
 				Backend: a.providerName,
 				Model:   modelName,
@@ -239,89 +241,111 @@ func (a *Agent) Prompt(ctx context.Context, input string) error {
 		if len(req.Tools) > 0 {
 			req.ToolChoice = "auto"
 		}
-	a.mu.Unlock()
-
-	a.emitLog("turn %d: LLM request model=%s messages=%d tools=%d", turn, modelName, len(llmMsgs), len(req.Tools))
-	events, err := a.provider.ChatCompletion(promptCtx, req)
-	if err != nil {
-		cancel()
-		errMsg := err.Error()
-		a.emitLog("turn %d: LLM error: %s", turn, errMsg)
-		a.mu.Lock()
-		a.emit(AgentEvent{Type: EventError, Error: fmt.Sprintf("LLM 调用失败: %s (后端=%s, 模型=%s)", errMsg, a.providerName, modelName)})
 		a.mu.Unlock()
-		return fmt.Errorf("chat completion: %w", err)
-	}
 
-	var assistantMsg *AgentMessage
-	var toolCalls []ToolCall
-
-	for evt := range events {
-		select {
-		case <-ctx.Done():
+		a.emitLog("turn %d: LLM request model=%s messages=%d tools=%d", turn, modelName, len(llmMsgs), len(req.Tools))
+		events, err := a.provider.ChatCompletion(promptCtx, req)
+		if err != nil {
 			cancel()
-			return ctx.Err()
-		default:
-		}
-		switch evt.Type {
-		case StreamEventText:
-			a.emitLog("stream: text delta, content_len=%d", len(evt.Content))
-			emptyResponseCount = 0 // 收到文本内容，重置空响应计数
-			if assistantMsg == nil {
-				assistantMsg = &AgentMessage{Role: RoleAssistant}
-				a.emit(AgentEvent{Type: EventMessageStart, Message: assistantMsg})
+			errMsg := err.Error()
+			a.emitLog("turn %d: LLM error: %s", turn, errMsg)
+			code, retryable := ErrCodeUpstreamUnavailable, false
+			var ae *AgentError
+			if errors.As(err, &ae) {
+				code, retryable = ae.Code, ae.Retryable
 			}
-			// reasoning_content 与 content 都累积到 assistantMsg，供下一轮回传给 DeepSeek
-			if evt.ReasoningContent != "" {
-				assistantMsg.ReasoningContent += evt.ReasoningContent
-			}
-			if evt.Content != "" {
-				assistantMsg.Content += evt.Content
-				a.emit(AgentEvent{Type: EventMessageUpdate, Message: &AgentMessage{Role: RoleAssistant, Content: evt.Content}})
-			}
-
-		case StreamEventProxyMeta:
-			if evt.ProxyMeta != nil {
-				// 缓存 ProxyClaw 管线元数据：后续无 tool_calls 判定时用此判断是否跳过重试
-				a.proxyMeta = evt.ProxyMeta
-				a.emit(AgentEvent{Type: EventProxyMeta, ProxyMeta: evt.ProxyMeta})
-			}
-
-		case StreamEventToolCall:
-			if evt.ToolCall != nil {
-				a.emitLog("stream: tool call delta, name=%s", evt.ToolCall.Function.Name)
-				emptyResponseCount = 0 // 收到工具调用，重置空响应计数
-				toolCalls = mergeToolCallDelta(toolCalls, *evt.ToolCall)
-			}
-
-		case StreamEventDone:
-			a.emitLog("stream: done, assistantMsg=%v toolCalls=%d", assistantMsg != nil, len(toolCalls))
-			if assistantMsg != nil {
-				a.emit(AgentEvent{Type: EventMessageEnd, Message: assistantMsg})
-			}
-
-		case StreamEventError:
-			a.emitLog("stream: error=%s", evt.Error)
-			cancel()
-			a.emit(AgentEvent{Type: EventMessageEnd, Message: &AgentMessage{Role: RoleAssistant, Content: evt.Error}})
-			a.emit(AgentEvent{Type: EventError, Error: fmt.Sprintf("后端返回错误: %s", evt.Error)})
-			return fmt.Errorf("stream error: %s", evt.Error)
-		}
-	}
-
-	a.mu.Lock()
-	if len(toolCalls) == 0 && assistantMsg != nil {
-		if inferred := inferToolCallsFromText(assistantMsg.Content, turn); len(inferred) > 0 {
-			toolCalls = inferred
+			a.mu.Lock()
 			a.emit(AgentEvent{
-				Type: EventMessageUpdate,
-				Message: &AgentMessage{
-					Role:    RoleAssistant,
-					Content: "\n[系统] 检测到 shell 命令文本，转为 bash 工具调用（需权限确认）",
-				},
+				Type:      EventError,
+				Turn:      turn,
+				Error:     fmt.Sprintf("LLM 调用失败: %s (后端=%s, 模型=%s)。已保留本 session 历史，可再次 prompt 续跑。", errMsg, a.providerName, modelName),
+				ErrorCode: code,
+				Retryable: retryable,
+				CanResume: true,
 			})
+			a.mu.Unlock()
+			if ae != nil {
+				return ae
+			}
+			return fmt.Errorf("chat completion: %w", err)
 		}
-	}
+
+		var assistantMsg *AgentMessage
+		var toolCalls []ToolCall
+
+		for evt := range events {
+			select {
+			case <-ctx.Done():
+				cancel()
+				return a.promptAbortedError(ctx.Err(), turn)
+			default:
+			}
+			switch evt.Type {
+			case StreamEventText:
+				a.emitLog("stream: text delta, content_len=%d", len(evt.Content))
+				emptyResponseCount = 0 // 收到文本内容，重置空响应计数
+				if assistantMsg == nil {
+					assistantMsg = &AgentMessage{Role: RoleAssistant}
+					a.emit(AgentEvent{Type: EventMessageStart, Turn: turn, Message: assistantMsg})
+				}
+				// reasoning_content 与 content 都累积到 assistantMsg，供下一轮回传给 DeepSeek
+				if evt.ReasoningContent != "" {
+					assistantMsg.ReasoningContent += evt.ReasoningContent
+				}
+				if evt.Content != "" {
+					assistantMsg.Content += evt.Content
+					a.emit(AgentEvent{Type: EventMessageUpdate, Turn: turn, Message: &AgentMessage{Role: RoleAssistant, Content: evt.Content}})
+				}
+
+			case StreamEventProxyMeta:
+				if evt.ProxyMeta != nil {
+					// 缓存 ProxyClaw 管线元数据：后续无 tool_calls 判定时用此判断是否跳过重试
+					a.proxyMeta = evt.ProxyMeta
+					a.emit(AgentEvent{Type: EventProxyMeta, Turn: turn, ProxyMeta: evt.ProxyMeta})
+				}
+
+			case StreamEventToolCall:
+				if evt.ToolCall != nil {
+					a.emitLog("stream: tool call delta, name=%s", evt.ToolCall.Function.Name)
+					emptyResponseCount = 0 // 收到工具调用，重置空响应计数
+					toolCalls = mergeToolCallDelta(toolCalls, *evt.ToolCall)
+				}
+
+			case StreamEventDone:
+				a.emitLog("stream: done, assistantMsg=%v toolCalls=%d", assistantMsg != nil, len(toolCalls))
+				if assistantMsg != nil {
+					a.emit(AgentEvent{Type: EventMessageEnd, Turn: turn, Message: assistantMsg})
+				}
+
+			case StreamEventError:
+				a.emitLog("stream: error=%s", evt.Error)
+				cancel()
+				a.emit(AgentEvent{Type: EventMessageEnd, Turn: turn, Message: &AgentMessage{Role: RoleAssistant, Content: evt.Error}})
+				a.emit(AgentEvent{
+					Type:      EventError,
+					Turn:      turn,
+					Error:     fmt.Sprintf("后端返回错误: %s", evt.Error),
+					ErrorCode: ErrCodeStreamInterrupted,
+					Retryable: true,
+				})
+				return fmt.Errorf("stream error: %s", evt.Error)
+			}
+		}
+
+		a.mu.Lock()
+		if len(toolCalls) == 0 && assistantMsg != nil {
+			if inferred := inferToolCallsFromText(assistantMsg.Content, turn); len(inferred) > 0 {
+				toolCalls = inferred
+				a.emit(AgentEvent{
+					Type: EventMessageUpdate,
+					Turn: turn,
+					Message: &AgentMessage{
+						Role:    RoleAssistant,
+						Content: "\n[系统] 检测到 shell 命令文本，转为 bash 工具调用（需权限确认）",
+					},
+				})
+			}
+		}
 
 		if assistantMsg != nil {
 			assistantMsg.ToolCalls = toolCalls
@@ -346,79 +370,47 @@ func (a *Agent) Prompt(ctx context.Context, input string) error {
 			// 管线不会返回 tool_calls（工具调用在服务端内部完成），不应注入系统提示并重试。
 			if a.proxyMeta != nil && a.proxyMeta.PipelineID != "" && assistantMsg != nil && assistantMsg.Content != "" {
 				a.emitLog("turn %d: ProxyClaw pipeline response (no tool calls expected), accepting as final answer", turn)
-				a.emit(AgentEvent{Type: EventTurnEnd})
+				a.emit(AgentEvent{Type: EventTurnEnd, Turn: turn})
 				a.mu.Unlock()
 				cancel()
 				break
 			}
 
-			// 检测 LLM 返回完全空内容（无文本、无工具调用）
-			if assistantMsg == nil || (assistantMsg != nil && assistantMsg.Content == "" && len(assistantMsg.ToolCalls) == 0) {
+			// 完全空内容：注入短提示后继续，避免直接结束又空转耗轮次
+			trulyEmpty := assistantMsg == nil || (assistantMsg.Content == "" && len(assistantMsg.ToolCalls) == 0)
+			if trulyEmpty {
 				emptyResponseCount++
 				a.emitLog("turn %d: empty response count=%d", turn, emptyResponseCount)
-			}
-
-			// 连续 3 轮空响应，说明 LLM 无法正常工作（可能是 API 配置错误、认证失败等）
-			if emptyResponseCount >= 3 {
-				errMsg := "LLM 连续返回空内容（无文本、无工具调用），请检查：\n1. API 地址是否正确（当前 URL 可能存在路径问题）\n2. API Key 是否有效\n3. 模型是否支持 function calling"
-				a.emit(AgentEvent{Type: EventError, Error: errMsg})
-				a.emit(AgentEvent{Type: EventTurnEnd})
+				if emptyResponseCount >= 3 {
+					errMsg := "LLM 连续返回空内容（无文本、无工具调用），请检查 API/模型/function calling 配置"
+					a.emit(AgentEvent{Type: EventError, Turn: turn, Error: errMsg, ErrorCode: ErrCodeInternal})
+					a.emit(AgentEvent{Type: EventTurnEnd, Turn: turn})
+					a.mu.Unlock()
+					cancel()
+					return fmt.Errorf("LLM 返回空内容: %s", errMsg)
+				}
+				a.messages = append(a.messages, &AgentMessage{
+					Role:    RoleSystem,
+					Content: "上一轮未返回有效内容。请直接使用工具（优先 grep/read_file 定位）或给出最终答案，不要空回复。",
+				})
+				a.emit(AgentEvent{Type: EventTurnEnd, Turn: turn})
 				a.mu.Unlock()
 				cancel()
-				return fmt.Errorf("LLM 返回空内容: %s", errMsg)
+				continue
 			}
 
-			a.emit(AgentEvent{Type: EventTurnEnd})
+			// 有文本、无工具：视为最终回答
+			a.emit(AgentEvent{Type: EventTurnEnd, Turn: turn})
 			a.mu.Unlock()
 			cancel()
 			break
 		}
 
 		a.emitLog("turn %d: %d tool calls to execute", turn, len(toolCalls))
-		for _, tc := range toolCalls {
-			tcInfo := &ToolCallInfo{
-				ID:       tc.ID,
-				ToolName: tc.Function.Name,
-				Input:    tc.Function.Arguments,
-			}
-
-			if a.hook != nil {
-				a.mu.Unlock()
-				decision := a.hook.BeforeToolCall(*tcInfo)
-				a.mu.Lock()
-				if decision.Block {
-					a.emit(AgentEvent{Type: EventToolPermissionDenied, ToolCall: tcInfo, Error: decision.Reason})
-					a.messages = append(a.messages, &AgentMessage{
-						Role:       RoleTool,
-						ToolCallID: tc.ID,
-						Content:    fmt.Sprintf("工具 %s 已被拒绝：%s", tc.Function.Name, decision.Reason),
-					})
-					continue
-				}
-			}
-
-			a.emit(AgentEvent{Type: EventToolExecutionStart, ToolCall: tcInfo})
-			a.mu.Unlock()
-
-			result := a.executeTool(ctx, tc)
-			resultInfo := &ToolResultInfo{
-				ID:       tc.ID,
-				ToolName: tc.Function.Name,
-				Content:  result.Content,
-				IsError:  result.IsError,
-			}
-
-			a.mu.Lock()
-			a.emit(AgentEvent{Type: EventToolExecutionEnd, ToolResult: resultInfo})
-			a.messages = append(a.messages, &AgentMessage{
-				Role:       RoleTool,
-				ToolCallID: tc.ID,
-				Content:    result.Content,
-			})
-		}
+		a.runToolCalls(ctx, turn, toolCalls)
 
 		a.emitLog("turn %d: turn end, %d tool results appended", turn, len(toolCalls))
-		a.emit(AgentEvent{Type: EventTurnEnd})
+		a.emit(AgentEvent{Type: EventTurnEnd, Turn: turn})
 		a.mu.Unlock()
 		cancel()
 	}
@@ -426,12 +418,144 @@ func (a *Agent) Prompt(ctx context.Context, input string) error {
 	a.emitLog("agent loop finished, total turns=%d maxTurns=%d", turn, a.options.MaxTurns)
 	if turn >= a.options.MaxTurns {
 		a.mu.Lock()
-		a.emit(AgentEvent{Type: EventError, Error: fmt.Sprintf("达到最大轮次限制 (%d)，循环终止", a.options.MaxTurns)})
+		a.emit(AgentEvent{
+			Type:      EventError,
+			Error:     fmt.Sprintf("达到最大轮次限制 (%d)，循环终止", a.options.MaxTurns),
+			ErrorCode: ErrCodeMaxTurns,
+		})
 		a.mu.Unlock()
 		return fmt.Errorf("达到最大轮次限制 (%d)", a.options.MaxTurns)
 	}
 
 	return nil
+}
+
+// promptAbortedError 将取消/超时转为可续跑错误（历史消息已保留在 session）
+func (a *Agent) promptAbortedError(err error, turn int) error {
+	ae := ClassifyTransportError(err)
+	if ae == nil {
+		ae = NewAgentError(ErrCodeAgentCancelled, "prompt aborted", false, err)
+	}
+	ae.Retryable = true
+	a.mu.Lock()
+	a.emit(AgentEvent{
+		Type:      EventError,
+		Turn:      turn,
+		Error:     fmt.Sprintf("%s。已保留本 session 历史，可再次 prompt 续跑。", ae.Message),
+		ErrorCode: ae.Code,
+		Retryable: true,
+		CanResume: true,
+	})
+	a.mu.Unlock()
+	return ae
+}
+
+// runToolCalls 执行本轮工具调用。
+// 调用方须持有 a.mu。权限确认可能临时 Unlock。
+// ToolExecution=parallel 且本批全部为只读工具时并行执行，结果仍按原始顺序回写。
+func (a *Agent) runToolCalls(ctx context.Context, turn int, toolCalls []ToolCall) {
+	type pending struct {
+		tc     ToolCall
+		info   *ToolCallInfo
+		denied bool
+		reason string
+	}
+	batch := make([]pending, 0, len(toolCalls))
+	for _, tc := range toolCalls {
+		info := &ToolCallInfo{
+			ID:       tc.ID,
+			ToolName: tc.Function.Name,
+			Input:    tc.Function.Arguments,
+			Turn:     turn,
+		}
+		p := pending{tc: tc, info: info}
+		if a.hook != nil {
+			a.mu.Unlock()
+			decision := a.hook.BeforeToolCall(*info)
+			a.mu.Lock()
+			if decision.Block {
+				p.denied = true
+				p.reason = decision.Reason
+				a.emit(AgentEvent{Type: EventToolPermissionDenied, Turn: turn, ToolCall: info, Error: decision.Reason})
+				a.messages = append(a.messages, &AgentMessage{
+					Role:       RoleTool,
+					ToolCallID: tc.ID,
+					Content:    fmt.Sprintf("工具 %s 已被拒绝：%s", tc.Function.Name, decision.Reason),
+				})
+			}
+		}
+		batch = append(batch, p)
+	}
+
+	executable := make([]pending, 0, len(batch))
+	for _, p := range batch {
+		if !p.denied {
+			executable = append(executable, p)
+		}
+	}
+	if len(executable) == 0 {
+		return
+	}
+
+	allReadOnly := true
+	for _, p := range executable {
+		if !a.registry.IsReadOnlyTool(p.tc.Function.Name) {
+			allReadOnly = false
+			break
+		}
+	}
+	useParallel := strings.EqualFold(a.options.ToolExecution, "parallel") && allReadOnly && len(executable) > 1
+	if !useParallel {
+		for _, p := range executable {
+			a.emit(AgentEvent{Type: EventToolExecutionStart, Turn: turn, ToolCall: p.info})
+			a.mu.Unlock()
+			result := a.executeTool(ctx, p.tc)
+			a.mu.Lock()
+			a.emit(AgentEvent{Type: EventToolExecutionEnd, Turn: turn, ToolResult: &ToolResultInfo{
+				ID: p.tc.ID, ToolName: p.tc.Function.Name, Content: result.Content, IsError: result.IsError, ExitCode: result.ExitCode,
+			}})
+			a.messages = append(a.messages, &AgentMessage{
+				Role: RoleTool, ToolCallID: p.tc.ID, Content: result.Content,
+			})
+		}
+		return
+	}
+
+	maxP := a.options.MaxParallel
+	if maxP <= 0 {
+		maxP = 5
+	}
+	a.emitLog("turn %d: parallel read-only tools=%d max_parallel=%d", turn, len(executable), maxP)
+	for _, p := range executable {
+		a.emit(AgentEvent{Type: EventToolExecutionStart, Turn: turn, ToolCall: p.info})
+	}
+	a.mu.Unlock()
+
+	results := make([]*ToolResult, len(executable))
+	exec := NewParallelExecutor(maxP)
+	tasks := make([]func(context.Context) error, len(executable))
+	for i := range executable {
+		i, p := i, executable[i]
+		tasks[i] = func(c context.Context) error {
+			results[i] = a.executeTool(c, p.tc)
+			return nil
+		}
+	}
+	_ = exec.Execute(ctx, tasks)
+
+	a.mu.Lock()
+	for i, p := range executable {
+		result := results[i]
+		if result == nil {
+			result = &ToolResult{Content: "工具执行无结果", IsError: true}
+		}
+		a.emit(AgentEvent{Type: EventToolExecutionEnd, Turn: turn, ToolResult: &ToolResultInfo{
+			ID: p.tc.ID, ToolName: p.tc.Function.Name, Content: result.Content, IsError: result.IsError, ExitCode: result.ExitCode,
+		}})
+		a.messages = append(a.messages, &AgentMessage{
+			Role: RoleTool, ToolCallID: p.tc.ID, Content: result.Content,
+		})
+	}
 }
 
 // executeTool 执行工具
@@ -588,8 +712,7 @@ func (a *Agent) SetModel(name string) {
 	a.options.Model = name
 }
 
-// buildWorkspaceContextInfo 构建仅包含事实性工作目录信息的 system 消息
-// 不包含任何行为指令或身份定义 — 这些由 Pipeline 的 system_prompt 提供
+// buildWorkspaceContextInfo 构建工作目录事实信息 + 极短效率提示（透明模式下无服务端 system 时有用）
 func (a *Agent) buildWorkspaceContextInfo(ctx *WorkspaceContext) string {
 	if ctx == nil {
 		return ""
@@ -630,6 +753,12 @@ func (a *Agent) buildWorkspaceContextInfo(ctx *WorkspaceContext) string {
 			sb.WriteString(fmt.Sprintf("... 等共 %d 个文件\n", len(ctx.Files)))
 		}
 	}
+
+	// 抑制勘察空转：优先定位，避免重复广扫
+	sb.WriteString("\n### 工具效率提示\n\n")
+	sb.WriteString("- 先用 glob/grep/read_file 定位关键文件，再深入阅读；避免多轮重复 list_dir 全树扫描。\n")
+	sb.WriteString("- 同一轮可并行发起多个只读工具（list_dir/read_file/glob/grep）。\n")
+	sb.WriteString("- 信息足够时尽快给出结论，不要为了「再确认」空转耗尽轮次。\n")
 
 	return sb.String()
 }

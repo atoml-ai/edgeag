@@ -64,6 +64,7 @@ type ConfirmRequest struct {
 	ToolName string
 	Input    string
 	ID       string
+	Turn     int
 }
 
 // ConfirmResult 确认结果
@@ -170,6 +171,7 @@ func (h *PermissionHook) BeforeToolCall(info ToolCallInfo) *ToolCallDecision {
 		ID:       info.ID,
 		ToolName: info.ToolName,
 		Input:    info.Input,
+		Turn:     info.Turn,
 	}
 
 	var result ConfirmResult
