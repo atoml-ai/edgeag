@@ -84,11 +84,11 @@ func (h *ConfigHandler) UpdateProxyClawConfig(c *gin.Context) {
 		return
 	}
 
-	config.ProxyClaw = proxyclaw
+	config.Centag = proxyclaw
 	if err := h.manager.Update(config); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 
-	c.JSON(http.StatusOK, config.ProxyClaw)
+	c.JSON(http.StatusOK, h.manager.GetCentag())
 }

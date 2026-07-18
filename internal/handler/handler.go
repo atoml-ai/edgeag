@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"edgeag/internal/codingagent"
+	"edgeag/internal/config"
 	"edgeag/internal/storage"
 	"edgeag/internal/tools"
 	"edgeag/internal/workspace"
@@ -33,11 +35,14 @@ import (
 //  4. 全程通过 SSE 事件流向前端推送进度（message/tool_start/tool_end/done）
 type PCAgentHandler struct {
 	sessions        sync.Map
-	baseURL         string // ProxyClaw 服务地址，如 http://127.0.0.1:20060
-	edition         string // personal 或 team，影响权限策略
-	allowWriteTools bool   // 团队版：是否允许写工具（交互式确认）
-	maxTokens       int    // LLM 响应最大 token 数，0 表示使用上游默认值
+	baseURL         string                // centag 服务地址，如 http://127.0.0.1:20060
+	edition         string                // personal 或 team，影响权限策略
+	allowWriteTools bool                  // 团队版：是否允许写工具（交互式确认）
+	maxTokens       int                   // LLM 响应最大 token 数，0 表示使用上游默认值
 	sessionStore    *storage.SessionStore // 会话持久化存储（nil 时不启用）
+
+	// 运行时配置（由 SetConfig 注入；nil 时用内置默认）
+	cfg *config.Config
 }
 
 // PCAgentSession PC Agent 会话
@@ -46,9 +51,13 @@ type PCAgentSession struct {
 	Workspace   string
 	Model       string
 	MaxTurns    int
+	ProxyMode   string
+	PipelineID  string
 	bearerToken string // 当前用户的 JWT Bearer token（转发给内部 API）
 	CreatedAt   time.Time
 	LastActive  time.Time
+
+	agentTimeout time.Duration
 
 	// Agent 实例（每个会话独立，保留多轮对话历史）
 	agent   *codingagent.Agent
@@ -64,17 +73,30 @@ type PCAgentSession struct {
 
 // AgentEvent SSE 事件（前端消费）
 type AgentEvent struct {
-	Type       string `json:"type"`
-	Content    string `json:"content,omitempty"`
-	Error      string `json:"error,omitempty"`
-	ToolName   string `json:"tool_name,omitempty"`
-	ToolInput  string `json:"tool_input,omitempty"`
-	ToolResult string `json:"tool_result,omitempty"`
-	ConfirmID  string `json:"confirm_id,omitempty"` // 权限确认请求 ID（前端确认后回传）
-	Backend    string `json:"backend,omitempty"`    // LLM backend name
-	Model      string `json:"model,omitempty"`      // LLM model name
-	IsError    bool   `json:"is_error,omitempty"`   // Tool result is an error
+	Type string `json:"type"`
+	// Turn 用指针：turn=0 序列化为 0；未设置（如 connected）不带该字段。
+	Turn         *int   `json:"turn,omitempty"`
+	ExitCode     *int   `json:"exit_code,omitempty"`
+	Content      string `json:"content,omitempty"`
+	Error        string `json:"error,omitempty"`
+	ErrorCode    string `json:"error_code,omitempty"`
+	Retryable    bool   `json:"retryable,omitempty"`
+	CanResume    bool   `json:"can_resume,omitempty"`
+	ToolName     string `json:"tool_name,omitempty"`
+	ToolInput    string `json:"tool_input,omitempty"`
+	ToolResult   string `json:"tool_result,omitempty"`
+	ConfirmID    string `json:"confirm_id,omitempty"`
+	Backend      string `json:"backend,omitempty"`
+	Model        string `json:"model,omitempty"`
+	IsError      bool   `json:"is_error,omitempty"`
+	Degraded     bool   `json:"degraded,omitempty"`
+	ProxyMode    string `json:"proxy_mode,omitempty"`
+	PipelineID   string `json:"pipeline_id,omitempty"`
+	Bypass       string `json:"bypass,omitempty"`
+	BypassReason string `json:"bypass_reason,omitempty"`
 }
+
+func turnPtr(n int) *int { return &n }
 
 // routeInfoSafe safely extracts fields from a possibly-nil RouteInfo pointer.
 func routeInfoSafe(ri *codingagent.RouteInfo) struct{ Backend, Model string } {
@@ -152,11 +174,31 @@ func (h *PCAgentHandler) SetSessionStore(store *storage.SessionStore) {
 	h.sessionStore = store
 }
 
+// SetConfig 注入运行时配置（超时、策略、重试等）
+func (h *PCAgentHandler) SetConfig(cfg *config.Config) {
+	h.cfg = cfg
+	if cfg != nil && cfg.Centag.URL != "" {
+		h.SetBaseURL(cfg.Centag.URL)
+	}
+	if cfg != nil && cfg.Agent.MaxTokens != 0 {
+		h.maxTokens = cfg.Agent.MaxTokens
+	}
+}
+
+func (h *PCAgentHandler) runtimeConfig() *config.Config {
+	if h.cfg != nil {
+		return h.cfg
+	}
+	return config.DefaultConfig()
+}
+
 // CreateSessionRequest 创建会话请求
 type CreateSessionRequest struct {
-	Workspace string `json:"workspace"`
-	Model     string `json:"model"`
-	MaxTurns  int    `json:"max_turns"`
+	Workspace  string `json:"workspace"`
+	Model      string `json:"model"`
+	MaxTurns   int    `json:"max_turns"`
+	ProxyMode  string `json:"proxy_mode"`  // 可选，覆盖全局 centag.proxy_mode
+	PipelineID string `json:"pipeline_id"` // 可选，覆盖全局 centag.pipeline_id
 }
 
 // PromptRequest 提示请求
@@ -167,10 +209,12 @@ type PromptRequest struct {
 
 // SessionResponse 会话响应
 type SessionResponse struct {
-	ID        string    `json:"id"`
-	Workspace string    `json:"workspace"`
-	Model     string    `json:"model,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
+	ID         string    `json:"id"`
+	Workspace  string    `json:"workspace"`
+	Model      string    `json:"model,omitempty"`
+	ProxyMode  string    `json:"proxy_mode,omitempty"`
+	PipelineID string    `json:"pipeline_id,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
 }
 
 // CreateSession 创建会话
@@ -182,82 +226,109 @@ func (h *PCAgentHandler) CreateSession(c *gin.Context) {
 		return
 	}
 
+	cfg := h.runtimeConfig()
 	if req.Workspace == "" {
 		req.Workspace = "."
 	}
 	if req.MaxTurns <= 0 {
-		req.MaxTurns = 30
+		req.MaxTurns = cfg.Agent.MaxTurns
 	}
+	if req.Model == "" {
+		req.Model = cfg.Agent.DefaultModel
+	}
+	proxyMode := req.ProxyMode
+	if proxyMode == "" {
+		proxyMode = cfg.Centag.ProxyMode
+	}
+	pipelineID := req.PipelineID
+	if pipelineID == "" {
+		pipelineID = cfg.Centag.PipelineID
+	}
+	// mode 优先：避免 pipeline.direct-backend 把透明模式盖成直连模板
+	req.Model = resolveModelForMode(req.Model, proxyMode)
 
 	token := extractBearerToken(c)
+	if token == "" && cfg.Centag.APIKey != "" {
+		token = cfg.Centag.APIKey
+	}
 	sessionID := fmt.Sprintf("pc_%d", time.Now().UnixNano())
 
-	// 创建 HTTP LLM 后端（通过 OpenAI 协议访问 ProxyClaw 20060 端口）
 	backend := codingagent.NewHTTPBackend(codingagent.HTTPBackendConfig{
-		BaseURL: h.baseURL,
-		Token:   token,
-		Model:   req.Model,
+		BaseURL:      h.baseURL,
+		Token:        token,
+		Model:        req.Model,
+		Timeout:      cfg.Centag.Timeout,
+		ProxyMode:    proxyMode,
+		PipelineID:   pipelineID,
+		SessionID:    sessionID,
+		MaxRetries:   cfg.Reliability.LLMMaxRetries,
+		RetryBackoff: cfg.Reliability.LLMRetryBackoff,
 	})
 
-	// 创建工具注册表（沙箱限制在 workspace 内）
-	registry := tools.NewToolRegistry(req.Workspace)
+	registry := tools.NewToolRegistryWithOptions(req.Workspace, tools.RegistryOptions{
+		ToolTimeout: cfg.Tools.Timeout,
+	})
 
-	// 权限策略：写入/bash 工具需要确认
 	policy := codingagent.NewPermissionPolicy([]string{"write", "edit", "bash"})
 	opts := codingagent.AgentOptions{
-		MaxTurns:  req.MaxTurns,
-		Model:     req.Model,
-		MaxTokens: h.maxTokens,
+		MaxTurns:      req.MaxTurns,
+		Model:         req.Model,
+		MaxTokens:     h.maxTokens,
+		ToolExecution: cfg.Tools.ExecutionMode,
+		MaxParallel:   cfg.Tools.MaxParallel,
 	}
+	agentTimeout := cfg.Agent.Timeout
 	agent := codingagent.NewAgent(backend, registry, opts, policy, &codingagent.RuntimeConfig{
-		Timeout: 10 * time.Minute,
+		Timeout: agentTimeout,
 	})
 
-	// 个人版（桌面版）：交互式确认，通过 SSE 推送确认请求给前端，用户选择后回传结果
-	// 团队版：默认 autoDeny（安全策略）；若配置 server.allow_write_tools=true，则也走交互式确认
 	isPersonal := h.edition == "personal"
 	allowWriteTools := isPersonal || h.allowWriteTools
-	GetLogger().Printf("[PC Agent] CreateSession: edition=%s isPersonal=%v allowWriteTools=%v", h.edition, isPersonal, allowWriteTools)
+	GetLogger().Printf("[PC Agent] CreateSession: edition=%s allowWriteTools=%v proxy_mode=%s pipeline=%s",
+		h.edition, allowWriteTools, proxyMode, pipelineID)
 	if allowWriteTools {
 		agent.SetAutoDeny(false)
-		GetLogger().Printf("[PC Agent] CreateSession: SetAutoDeny(false)")
 	} else {
 		agent.SetAutoDeny(true)
-		GetLogger().Printf("[PC Agent] CreateSession: SetAutoDeny(true) — tools will be auto-rejected without confirm dialog!")
+		GetLogger().Printf("[PC Agent] CreateSession: SetAutoDeny(true)")
 	}
 
 	session := &PCAgentSession{
-		ID:          sessionID,
-		Workspace:   req.Workspace,
-		Model:       req.Model,
-		MaxTurns:    req.MaxTurns,
-		bearerToken: token,
-		CreatedAt:   time.Now(),
-		agent:       agent,
-		backend:     backend,
-		done:        make(chan struct{}),
+		ID:           sessionID,
+		Workspace:    req.Workspace,
+		Model:        req.Model,
+		MaxTurns:     req.MaxTurns,
+		ProxyMode:    proxyMode,
+		PipelineID:   pipelineID,
+		bearerToken:  token,
+		CreatedAt:    time.Now(),
+		agentTimeout: agentTimeout,
+		agent:        agent,
+		backend:      backend,
+		done:         make(chan struct{}),
 	}
 
-	// 设置工作目录上下文
 	workspaceCtx := h.loadWorkspaceContext(req.Workspace)
 	if workspaceCtx != nil {
 		agent.SetWorkspaceContext(workspaceCtx)
 	}
 
-	// 允许写工具时：启动 goroutine 消费权限确认请求，转发为 SSE 事件
 	if allowWriteTools {
 		go session.forwardPermissionRequests()
 	}
 
 	h.sessions.Store(sessionID, session)
 
-	GetLogger().Printf("[PC Agent] Session created: id=%s workspace=%s model=%s", sessionID, req.Workspace, req.Model)
+	GetLogger().Printf("[PC Agent] Session created: id=%s workspace=%s model=%s mode=%s",
+		sessionID, req.Workspace, req.Model, proxyMode)
 
 	c.JSON(http.StatusOK, SessionResponse{
-		ID:        sessionID,
-		Workspace: req.Workspace,
-		Model:     req.Model,
-		CreatedAt: session.CreatedAt,
+		ID:         sessionID,
+		Workspace:  req.Workspace,
+		Model:      req.Model,
+		ProxyMode:  proxyMode,
+		PipelineID: pipelineID,
+		CreatedAt:  session.CreatedAt,
 	})
 }
 
@@ -269,10 +340,12 @@ func (h *PCAgentHandler) ListSessions(c *gin.Context) {
 	h.sessions.Range(func(key, value interface{}) bool {
 		session := value.(*PCAgentSession)
 		sessions = append(sessions, SessionResponse{
-			ID:        session.ID,
-			Workspace: session.Workspace,
-			Model:     session.Model,
-			CreatedAt: session.CreatedAt,
+			ID:         session.ID,
+			Workspace:  session.Workspace,
+			Model:      session.Model,
+			ProxyMode:  session.ProxyMode,
+			PipelineID: session.PipelineID,
+			CreatedAt:  session.CreatedAt,
 		})
 		return true
 	})
@@ -418,15 +491,28 @@ func (h *PCAgentHandler) runAgentLoop(session *PCAgentSession, input string) {
 		}
 	}()
 
-	// 执行 Agent Loop
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	timeout := session.agentTimeout
+	if timeout <= 0 {
+		timeout = h.runtimeConfig().Agent.Timeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	session.emit(AgentEvent{Type: "agent_start"})
+	// agent_start 仅由 codingagent 转发一次，避免重复
 
 	if err := agent.Prompt(ctx, input); err != nil {
 		GetLogger().Printf("[PC Agent] Prompt error: session=%s err=%v", session.ID, err)
-		session.emit(AgentEvent{Type: "error", Error: err.Error()})
+		evt := AgentEvent{Type: "error", Error: err.Error(), CanResume: true}
+		var ae *codingagent.AgentError
+		if errors.As(err, &ae) {
+			evt.ErrorCode = ae.Code
+			evt.Retryable = ae.Retryable
+			evt.CanResume = true
+		} else if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			evt.ErrorCode = codingagent.ErrCodeUpstreamTimeout
+			evt.Retryable = true
+		}
+		session.emit(evt)
 	}
 
 	session.emit(AgentEvent{Type: "agent_end"})
@@ -438,28 +524,43 @@ func (h *PCAgentHandler) forwardAgentEvent(session *PCAgentSession, evt codingag
 	switch evt.Type {
 	case codingagent.EventAgentStart:
 		session.emit(AgentEvent{
-			Type:    "agent_start",
+			Type:       "agent_start",
+			Backend:    routeInfoSafe(evt.RouteInfo).Backend,
+			Model:      routeInfoSafe(evt.RouteInfo).Model,
+			ProxyMode:  session.ProxyMode,
+			PipelineID: session.PipelineID,
+		})
+
+	case codingagent.EventTurnStart:
+		session.emit(AgentEvent{
+			Type:    "turn_start",
+			Turn:    turnPtr(evt.Turn),
 			Backend: routeInfoSafe(evt.RouteInfo).Backend,
 			Model:   routeInfoSafe(evt.RouteInfo).Model,
 		})
 
+	case codingagent.EventTurnEnd:
+		session.emit(AgentEvent{Type: "turn_end", Turn: turnPtr(evt.Turn)})
+
 	case codingagent.EventMessageStart:
-		session.emit(AgentEvent{Type: "message_start"})
+		session.emit(AgentEvent{Type: "message_start", Turn: turnPtr(evt.Turn)})
 
 	case codingagent.EventMessageUpdate:
 		if evt.Message != nil && evt.Message.Content != "" {
-			session.emit(AgentEvent{Type: "message_update", Content: evt.Message.Content})
+			session.emit(AgentEvent{Type: "message_update", Turn: turnPtr(evt.Turn), Content: evt.Message.Content})
 		}
 
 	case codingagent.EventMessageEnd:
-		session.emit(AgentEvent{Type: "message_end"})
+		session.emit(AgentEvent{Type: "message_end", Turn: turnPtr(evt.Turn)})
 
 	case codingagent.EventToolExecutionStart:
 		if evt.ToolCall != nil {
 			session.emit(AgentEvent{
 				Type:      "tool_start",
+				Turn:      turnPtr(evt.Turn),
 				ToolName:  evt.ToolCall.ToolName,
 				ToolInput: evt.ToolCall.Input,
+				ConfirmID: evt.ToolCall.ID,
 			})
 		}
 
@@ -467,35 +568,92 @@ func (h *PCAgentHandler) forwardAgentEvent(session *PCAgentSession, evt codingag
 		if evt.ToolResult != nil {
 			session.emit(AgentEvent{
 				Type:       "tool_end",
+				Turn:       turnPtr(evt.Turn),
 				ToolName:   evt.ToolResult.ToolName,
 				ToolResult: evt.ToolResult.Content,
 				IsError:    evt.ToolResult.IsError,
+				ExitCode:   evt.ToolResult.ExitCode,
+				ConfirmID:  evt.ToolResult.ID,
 			})
 		}
 
 	case codingagent.EventToolPermissionDenied:
 		if evt.ToolCall != nil {
 			session.emit(AgentEvent{
-				Type:      "tool_denied",
-				ToolName:  evt.ToolCall.ToolName,
-				Error:     evt.Error,
+				Type:     "tool_denied",
+				Turn:     turnPtr(evt.Turn),
+				ToolName: evt.ToolCall.ToolName,
+				Error:    evt.Error,
 			})
 		}
 
 	case codingagent.EventError:
-		session.emit(AgentEvent{Type: "error", Error: evt.Error})
+		session.emit(AgentEvent{
+			Type:      "error",
+			Turn:      turnPtr(evt.Turn),
+			Error:     evt.Error,
+			ErrorCode: evt.ErrorCode,
+			Retryable: evt.Retryable,
+			CanResume: evt.CanResume,
+		})
 
-	case codingagent.EventTurnStart, codingagent.EventTurnEnd:
-		// 轮次事件不转发，避免前端噪音
+	case codingagent.EventProxyMeta:
+		if evt.ProxyMeta != nil {
+			session.emit(AgentEvent{
+				Type:         "proxy_meta",
+				Turn:         turnPtr(evt.Turn),
+				ProxyMode:    evt.ProxyMeta.Mode,
+				PipelineID:   evt.ProxyMeta.PipelineID,
+				Degraded:     evt.ProxyMeta.Degraded,
+				Bypass:       evt.ProxyMeta.Bypass,
+				BypassReason: evt.ProxyMeta.BypassReason,
+				Backend:      evt.ProxyMeta.BackendID,
+				Model:        evt.ProxyMeta.ExecutorModel,
+			})
+		}
 	}
+}
+
+// Healthz 健康检查：区分本机与 centag 可达性
+// GET /healthz
+func (h *PCAgentHandler) Healthz(c *gin.Context) {
+	cfg := h.runtimeConfig()
+	result := gin.H{
+		"status": "ok",
+		"centag": gin.H{
+			"url":         h.baseURL,
+			"proxy_mode":  cfg.Centag.ProxyMode,
+			"pipeline_id": cfg.Centag.PipelineID,
+			"reachable":   false,
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	probe := codingagent.NewHTTPBackend(codingagent.HTTPBackendConfig{
+		BaseURL: h.baseURL,
+		Token:   cfg.Centag.APIKey,
+		Timeout: 5 * time.Second,
+	})
+	if err := probe.Ping(ctx); err != nil {
+		result["status"] = "degraded"
+		result["centag"].(gin.H)["reachable"] = false
+		result["centag"].(gin.H)["error"] = err.Error()
+		c.JSON(http.StatusOK, result)
+		return
+	}
+
+	result["centag"].(gin.H)["reachable"] = true
+	c.JSON(http.StatusOK, result)
 }
 
 // MessageResponse 消息响应
 type MessageResponse struct {
-	ID        int64     `json:"id"`
-	Role      string    `json:"role"`
-	Content   string    `json:"content,omitempty"`
-	Timestamp string    `json:"timestamp"`
+	ID        int64  `json:"id"`
+	Role      string `json:"role"`
+	Content   string `json:"content,omitempty"`
+	Timestamp string `json:"timestamp"`
 }
 
 // GetSessionMessages 获取会话消息历史
@@ -613,6 +771,7 @@ func (s *PCAgentSession) forwardPermissionRequests() {
 			}
 			s.emit(AgentEvent{
 				Type:      "tool_permission_request",
+				Turn:      turnPtr(req.Turn),
 				ToolName:  req.ToolName,
 				ToolInput: req.Input,
 				ConfirmID: req.ID,
