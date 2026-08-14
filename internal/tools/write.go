@@ -6,14 +6,14 @@ import (
 	"os"
 	"strings"
 
-	"edgeag/internal/codingagent"
+	"edgeag/pkg/agentcore"
 )
 
 type WriteFileTool struct {
 	workspace string
 }
 
-func NewWriteFileTool(workspace string) codingagent.Tool {
+func NewWriteFileTool(workspace string) agentcore.Tool {
 	return &WriteFileTool{workspace: workspace}
 }
 
@@ -38,29 +38,29 @@ func (t *WriteFileTool) ParamSchema() map[string]any {
 	}
 }
 
-func (t *WriteFileTool) Execute(_ context.Context, params map[string]any) (*codingagent.ToolResult, error) {
+func (t *WriteFileTool) Execute(_ context.Context, params map[string]any) (*agentcore.ToolResult, error) {
 	rawPath, ok := params["path"]
 	if !ok {
-		return &codingagent.ToolResult{IsError: true, Content: "missing 'path' parameter"}, nil
+		return &agentcore.ToolResult{IsError: true, Content: "missing 'path' parameter"}, nil
 	}
 	path, ok := rawPath.(string)
 	if !ok {
-		return &codingagent.ToolResult{IsError: true, Content: "'path' must be a string"}, nil
+		return &agentcore.ToolResult{IsError: true, Content: "'path' must be a string"}, nil
 	}
 
 	path = normalizePath(t.workspace, path)
 
 	rawContent, ok := params["content"]
 	if !ok {
-		return &codingagent.ToolResult{IsError: true, Content: "missing 'content' parameter"}, nil
+		return &agentcore.ToolResult{IsError: true, Content: "missing 'content' parameter"}, nil
 	}
 	content, ok := rawContent.(string)
 	if !ok {
-		return &codingagent.ToolResult{IsError: true, Content: "'content' must be a string"}, nil
+		return &agentcore.ToolResult{IsError: true, Content: "'content' must be a string"}, nil
 	}
 
 	if fi, err := os.Stat(path); err == nil && fi.IsDir() {
-		return &codingagent.ToolResult{IsError: true, Content: fmt.Sprintf("路径 %s 是一个已存在的目录，无法写入文件。请使用其他文件名", path)}, nil
+		return &agentcore.ToolResult{IsError: true, Content: fmt.Sprintf("路径 %s 是一个已存在的目录，无法写入文件。请使用其他文件名", path)}, nil
 	}
 
 	dir := path
@@ -69,22 +69,22 @@ func (t *WriteFileTool) Execute(_ context.Context, params map[string]any) (*codi
 	}
 	if dir != "" {
 		if err := os.MkdirAll(dir, 0755); err != nil {
-			return &codingagent.ToolResult{IsError: true, Content: fmt.Sprintf("创建目录失败: %v", err)}, nil
+			return &agentcore.ToolResult{IsError: true, Content: fmt.Sprintf("创建目录失败: %v", err)}, nil
 		}
 	}
 
 	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
-		return &codingagent.ToolResult{IsError: true, Content: fmt.Sprintf("写入失败: %v", err)}, nil
+		return &agentcore.ToolResult{IsError: true, Content: fmt.Sprintf("写入失败: %v", err)}, nil
 	}
 
-	return &codingagent.ToolResult{Content: fmt.Sprintf("成功写入 %d 字节到 %s", len(content), path)}, nil
+	return &agentcore.ToolResult{Content: fmt.Sprintf("成功写入 %d 字节到 %s", len(content), path)}, nil
 }
 
 type EditFileTool struct {
 	workspace string
 }
 
-func NewEditFileTool(workspace string) codingagent.Tool {
+func NewEditFileTool(workspace string) agentcore.Tool {
 	return &EditFileTool{workspace: workspace}
 }
 
@@ -117,34 +117,34 @@ func (t *EditFileTool) ParamSchema() map[string]any {
 	}
 }
 
-func (t *EditFileTool) Execute(_ context.Context, params map[string]any) (*codingagent.ToolResult, error) {
+func (t *EditFileTool) Execute(_ context.Context, params map[string]any) (*agentcore.ToolResult, error) {
 	rawPath, ok := params["path"]
 	if !ok {
-		return &codingagent.ToolResult{IsError: true, Content: "missing 'path' parameter"}, nil
+		return &agentcore.ToolResult{IsError: true, Content: "missing 'path' parameter"}, nil
 	}
 	path, ok := rawPath.(string)
 	if !ok {
-		return &codingagent.ToolResult{IsError: true, Content: "'path' must be a string"}, nil
+		return &agentcore.ToolResult{IsError: true, Content: "'path' must be a string"}, nil
 	}
 
 	path = normalizePath(t.workspace, path)
 
 	rawOld, ok := params["old"]
 	if !ok {
-		return &codingagent.ToolResult{IsError: true, Content: "missing 'old' parameter"}, nil
+		return &agentcore.ToolResult{IsError: true, Content: "missing 'old' parameter"}, nil
 	}
 	oldStr, ok := rawOld.(string)
 	if !ok {
-		return &codingagent.ToolResult{IsError: true, Content: "'old' must be a string"}, nil
+		return &agentcore.ToolResult{IsError: true, Content: "'old' must be a string"}, nil
 	}
 
 	rawNew, ok := params["new"]
 	if !ok {
-		return &codingagent.ToolResult{IsError: true, Content: "missing 'new' parameter"}, nil
+		return &agentcore.ToolResult{IsError: true, Content: "missing 'new' parameter"}, nil
 	}
 	newStr, ok := rawNew.(string)
 	if !ok {
-		return &codingagent.ToolResult{IsError: true, Content: "'new' must be a string"}, nil
+		return &agentcore.ToolResult{IsError: true, Content: "'new' must be a string"}, nil
 	}
 
 	replaceAll := false
@@ -157,7 +157,7 @@ func (t *EditFileTool) Execute(_ context.Context, params map[string]any) (*codin
 	// Safety guard: reject replace_all on single-character or whitespace-only
 	// patterns that would likely corrupt the entire file structure.
 	if replaceAll && len(oldStr) <= 2 {
-		return &codingagent.ToolResult{
+		return &agentcore.ToolResult{
 			IsError: true,
 			Content: fmt.Sprintf(
 				"拒绝操作: replace_all + 极短匹配模式('%s')会破坏文件结构。请使用更具体的目标字符串，或设置 replace_all=false 只替换单个匹配项。",
@@ -168,7 +168,7 @@ func (t *EditFileTool) Execute(_ context.Context, params map[string]any) (*codin
 
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return &codingagent.ToolResult{IsError: true, Content: fmt.Sprintf("read error: %v", err)}, nil
+		return &agentcore.ToolResult{IsError: true, Content: fmt.Sprintf("read error: %v", err)}, nil
 	}
 
 	var newContent string
@@ -178,7 +178,7 @@ func (t *EditFileTool) Execute(_ context.Context, params map[string]any) (*codin
 		replaced = strings.Count(string(data), oldStr)
 		// Safety guard: warn if too many replacements
 		if replaced > 50 {
-			return &codingagent.ToolResult{
+			return &agentcore.ToolResult{
 				IsError: true,
 				Content: fmt.Sprintf(
 					"拒绝操作: replace_all 会替换 %d 处匹配项，超过安全上限 50。请使用更具体的目标字符串来缩小替换范围，对文件只做精准修改。",
@@ -189,22 +189,22 @@ func (t *EditFileTool) Execute(_ context.Context, params map[string]any) (*codin
 	} else {
 		index := strings.Index(string(data), oldStr)
 		if index == -1 {
-			return &codingagent.ToolResult{IsError: true, Content: fmt.Sprintf("no occurrences of '%s' found in %s", oldStr, path)}, nil
+			return &agentcore.ToolResult{IsError: true, Content: fmt.Sprintf("no occurrences of '%s' found in %s", oldStr, path)}, nil
 		}
 		newContent = string(data)[:index] + newStr + string(data)[index+len(oldStr):]
 		replaced = 1
 	}
 
 	if replaced == 0 {
-		return &codingagent.ToolResult{IsError: true, Content: fmt.Sprintf("no occurrences of '%s' found in %s", oldStr, path)}, nil
+		return &agentcore.ToolResult{IsError: true, Content: fmt.Sprintf("no occurrences of '%s' found in %s", oldStr, path)}, nil
 	}
 
 	if err := os.WriteFile(path, []byte(newContent), 0644); err != nil {
-		return &codingagent.ToolResult{IsError: true, Content: fmt.Sprintf("write error: %v", err)}, nil
+		return &agentcore.ToolResult{IsError: true, Content: fmt.Sprintf("write error: %v", err)}, nil
 	}
 
 	if replaceAll {
-		return &codingagent.ToolResult{Content: fmt.Sprintf("replaced %d occurrences of '%s' with '%s' in %s", replaced, oldStr, newStr, path)}, nil
+		return &agentcore.ToolResult{Content: fmt.Sprintf("replaced %d occurrences of '%s' with '%s' in %s", replaced, oldStr, newStr, path)}, nil
 	}
-	return &codingagent.ToolResult{Content: fmt.Sprintf("replaced '%s' with '%s' in %s", oldStr, newStr, path)}, nil
+	return &agentcore.ToolResult{Content: fmt.Sprintf("replaced '%s' with '%s' in %s", oldStr, newStr, path)}, nil
 }

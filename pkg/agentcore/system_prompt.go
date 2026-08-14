@@ -1,4 +1,4 @@
-package codingagent
+package agentcore
 
 // system_prompt.go — 注意：system prompt 已从 Go 代码迁移至 Pipeline YAML 配置。
 // 身份定义、行为准则、工具使用规则均由对应流水线的 system_prompt 字段提供：

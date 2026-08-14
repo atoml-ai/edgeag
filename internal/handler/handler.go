@@ -14,7 +14,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"edgeag/internal/codingagent"
+	"edgeag/pkg/agentcore"
 	"edgeag/internal/config"
 	"edgeag/internal/storage"
 	"edgeag/internal/tools"
@@ -28,7 +28,7 @@ import (
 // 一样获取服务。Agent 服务与 ProxyClaw 完全解耦：它不依赖 ProxyClaw 的
 // 内部包，仅通过 20060 端口的 OpenAI 协议获取 LLM 能力。
 //
-// Agent Loop（多轮 LLM 推理 + 工具调用）由 internal/codingagent.Agent 实现：
+// Agent Loop（多轮 LLM 推理 + 工具调用）由 internal/agentcore.Agent 实现：
 //  1. 用户输入 → 构造 OpenAI 请求（含 tools 定义）→ 调用 /v1/chat/completions
 //  2. 解析 LLM 返回的 tool_calls → 执行本地工具（bash/read_file/write_file...）
 //  3. 工具结果回传给 LLM → 继续推理，直到无工具调用或达到 MaxTurns
@@ -60,8 +60,8 @@ type PCAgentSession struct {
 	agentTimeout time.Duration
 
 	// Agent 实例（每个会话独立，保留多轮对话历史）
-	agent   *codingagent.Agent
-	backend *codingagent.HTTPBackend
+	agent   *agentcore.Agent
+	backend *agentcore.HTTPBackend
 	agentMu sync.Mutex
 
 	// SSE 订阅者
@@ -99,7 +99,7 @@ type AgentEvent struct {
 func turnPtr(n int) *int { return &n }
 
 // routeInfoSafe safely extracts fields from a possibly-nil RouteInfo pointer.
-func routeInfoSafe(ri *codingagent.RouteInfo) struct{ Backend, Model string } {
+func routeInfoSafe(ri *agentcore.RouteInfo) struct{ Backend, Model string } {
 	if ri == nil {
 		return struct{ Backend, Model string }{}
 	}
@@ -253,7 +253,7 @@ func (h *PCAgentHandler) CreateSession(c *gin.Context) {
 	}
 	sessionID := fmt.Sprintf("pc_%d", time.Now().UnixNano())
 
-	backend := codingagent.NewHTTPBackend(codingagent.HTTPBackendConfig{
+	backend := agentcore.NewHTTPBackend(agentcore.HTTPBackendConfig{
 		BaseURL:      h.baseURL,
 		Token:        token,
 		Model:        req.Model,
@@ -269,8 +269,8 @@ func (h *PCAgentHandler) CreateSession(c *gin.Context) {
 		ToolTimeout: cfg.Tools.Timeout,
 	})
 
-	policy := codingagent.NewPermissionPolicy([]string{"write", "edit", "bash"})
-	opts := codingagent.AgentOptions{
+	policy := agentcore.NewPermissionPolicy([]string{"write", "edit", "bash"})
+	opts := agentcore.AgentOptions{
 		MaxTurns:      req.MaxTurns,
 		Model:         req.Model,
 		MaxTokens:     h.maxTokens,
@@ -278,7 +278,7 @@ func (h *PCAgentHandler) CreateSession(c *gin.Context) {
 		MaxParallel:   cfg.Tools.MaxParallel,
 	}
 	agentTimeout := cfg.Agent.Timeout
-	agent := codingagent.NewAgent(backend, registry, opts, policy, &codingagent.RuntimeConfig{
+	agent := agentcore.NewAgent(backend, registry, opts, policy, &agentcore.RuntimeConfig{
 		Timeout: agentTimeout,
 	})
 
@@ -354,7 +354,7 @@ func (h *PCAgentHandler) ListSessions(c *gin.Context) {
 }
 
 // loadWorkspaceContext 加载工作目录上下文
-func (h *PCAgentHandler) loadWorkspaceContext(workspacePath string) *codingagent.WorkspaceContext {
+func (h *PCAgentHandler) loadWorkspaceContext(workspacePath string) *agentcore.WorkspaceContext {
 	if workspacePath == "" || workspacePath == "." {
 		return nil
 	}
@@ -371,7 +371,7 @@ func (h *PCAgentHandler) loadWorkspaceContext(workspacePath string) *codingagent
 		return nil
 	}
 
-	ctx := &codingagent.WorkspaceContext{
+	ctx := &agentcore.WorkspaceContext{
 		Path: absPath,
 		Name: filepath.Base(absPath),
 	}
@@ -503,13 +503,13 @@ func (h *PCAgentHandler) runAgentLoop(session *PCAgentSession, input string) {
 	if err := agent.Prompt(ctx, input); err != nil {
 		GetLogger().Printf("[PC Agent] Prompt error: session=%s err=%v", session.ID, err)
 		evt := AgentEvent{Type: "error", Error: err.Error(), CanResume: true}
-		var ae *codingagent.AgentError
+		var ae *agentcore.AgentError
 		if errors.As(err, &ae) {
 			evt.ErrorCode = ae.Code
 			evt.Retryable = ae.Retryable
 			evt.CanResume = true
 		} else if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			evt.ErrorCode = codingagent.ErrCodeUpstreamTimeout
+			evt.ErrorCode = agentcore.ErrCodeUpstreamTimeout
 			evt.Retryable = true
 		}
 		session.emit(evt)
@@ -519,10 +519,10 @@ func (h *PCAgentHandler) runAgentLoop(session *PCAgentSession, input string) {
 	<-doneCh
 }
 
-// forwardAgentEvent 将 codingagent.AgentEvent 转换为前端 SSE 事件
-func (h *PCAgentHandler) forwardAgentEvent(session *PCAgentSession, evt codingagent.AgentEvent) {
+// forwardAgentEvent 将 agentcore.AgentEvent 转换为前端 SSE 事件
+func (h *PCAgentHandler) forwardAgentEvent(session *PCAgentSession, evt agentcore.AgentEvent) {
 	switch evt.Type {
-	case codingagent.EventAgentStart:
+	case agentcore.EventAgentStart:
 		session.emit(AgentEvent{
 			Type:       "agent_start",
 			Backend:    routeInfoSafe(evt.RouteInfo).Backend,
@@ -531,7 +531,7 @@ func (h *PCAgentHandler) forwardAgentEvent(session *PCAgentSession, evt codingag
 			PipelineID: session.PipelineID,
 		})
 
-	case codingagent.EventTurnStart:
+	case agentcore.EventTurnStart:
 		session.emit(AgentEvent{
 			Type:    "turn_start",
 			Turn:    turnPtr(evt.Turn),
@@ -539,21 +539,21 @@ func (h *PCAgentHandler) forwardAgentEvent(session *PCAgentSession, evt codingag
 			Model:   routeInfoSafe(evt.RouteInfo).Model,
 		})
 
-	case codingagent.EventTurnEnd:
+	case agentcore.EventTurnEnd:
 		session.emit(AgentEvent{Type: "turn_end", Turn: turnPtr(evt.Turn)})
 
-	case codingagent.EventMessageStart:
+	case agentcore.EventMessageStart:
 		session.emit(AgentEvent{Type: "message_start", Turn: turnPtr(evt.Turn)})
 
-	case codingagent.EventMessageUpdate:
+	case agentcore.EventMessageUpdate:
 		if evt.Message != nil && evt.Message.Content != "" {
 			session.emit(AgentEvent{Type: "message_update", Turn: turnPtr(evt.Turn), Content: evt.Message.Content})
 		}
 
-	case codingagent.EventMessageEnd:
+	case agentcore.EventMessageEnd:
 		session.emit(AgentEvent{Type: "message_end", Turn: turnPtr(evt.Turn)})
 
-	case codingagent.EventToolExecutionStart:
+	case agentcore.EventToolExecutionStart:
 		if evt.ToolCall != nil {
 			session.emit(AgentEvent{
 				Type:      "tool_start",
@@ -564,7 +564,7 @@ func (h *PCAgentHandler) forwardAgentEvent(session *PCAgentSession, evt codingag
 			})
 		}
 
-	case codingagent.EventToolExecutionEnd:
+	case agentcore.EventToolExecutionEnd:
 		if evt.ToolResult != nil {
 			session.emit(AgentEvent{
 				Type:       "tool_end",
@@ -577,7 +577,7 @@ func (h *PCAgentHandler) forwardAgentEvent(session *PCAgentSession, evt codingag
 			})
 		}
 
-	case codingagent.EventToolPermissionDenied:
+	case agentcore.EventToolPermissionDenied:
 		if evt.ToolCall != nil {
 			session.emit(AgentEvent{
 				Type:     "tool_denied",
@@ -587,7 +587,7 @@ func (h *PCAgentHandler) forwardAgentEvent(session *PCAgentSession, evt codingag
 			})
 		}
 
-	case codingagent.EventError:
+	case agentcore.EventError:
 		session.emit(AgentEvent{
 			Type:      "error",
 			Turn:      turnPtr(evt.Turn),
@@ -597,7 +597,7 @@ func (h *PCAgentHandler) forwardAgentEvent(session *PCAgentSession, evt codingag
 			CanResume: evt.CanResume,
 		})
 
-	case codingagent.EventProxyMeta:
+	case agentcore.EventProxyMeta:
 		if evt.ProxyMeta != nil {
 			session.emit(AgentEvent{
 				Type:         "proxy_meta",
@@ -631,7 +631,7 @@ func (h *PCAgentHandler) Healthz(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
 
-	probe := codingagent.NewHTTPBackend(codingagent.HTTPBackendConfig{
+	probe := agentcore.NewHTTPBackend(agentcore.HTTPBackendConfig{
 		BaseURL: h.baseURL,
 		Token:   cfg.Centag.APIKey,
 		Timeout: 5 * time.Second,
@@ -811,7 +811,7 @@ func (h *PCAgentHandler) ConfirmTool(c *gin.Context) {
 	}
 
 	GetLogger().Printf("[PC Agent] ConfirmTool: session=%s confirm_id=%s approved=%v trustTool=%v", sessionID, confirmID, req.Approved, req.TrustTool)
-	session.agent.SubmitConfirmResult(codingagent.ConfirmResult{
+	session.agent.SubmitConfirmResult(agentcore.ConfirmResult{
 		ID:        confirmID,
 		Approved:  req.Approved,
 		Reason:    req.Reason,

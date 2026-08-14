@@ -7,14 +7,14 @@ import (
 	"path/filepath"
 	"strings"
 
-	"edgeag/internal/codingagent"
+	"edgeag/pkg/agentcore"
 )
 
 type GlobTool struct {
 	workspace string
 }
 
-func NewGlobTool(workspace string) codingagent.Tool {
+func NewGlobTool(workspace string) agentcore.Tool {
 	return &GlobTool{workspace: workspace}
 }
 
@@ -39,14 +39,14 @@ func (t *GlobTool) ParamSchema() map[string]any {
 	}
 }
 
-func (t *GlobTool) Execute(_ context.Context, params map[string]any) (*codingagent.ToolResult, error) {
+func (t *GlobTool) Execute(_ context.Context, params map[string]any) (*agentcore.ToolResult, error) {
 	rawPattern, ok := params["pattern"]
 	if !ok {
-		return &codingagent.ToolResult{IsError: true, Content: "missing 'pattern' parameter"}, nil
+		return &agentcore.ToolResult{IsError: true, Content: "missing 'pattern' parameter"}, nil
 	}
 	pattern, ok := rawPattern.(string)
 	if !ok {
-		return &codingagent.ToolResult{IsError: true, Content: "'pattern' must be a string"}, nil
+		return &agentcore.ToolResult{IsError: true, Content: "'pattern' must be a string"}, nil
 	}
 
 	rawPath, _ := params["path"].(string)
@@ -58,21 +58,21 @@ func (t *GlobTool) Execute(_ context.Context, params map[string]any) (*codingage
 
 	matches, err := filepath.Glob(filepath.Join(rawPath, pattern))
 	if err != nil {
-		return &codingagent.ToolResult{IsError: true, Content: fmt.Sprintf("glob error: %v", err)}, nil
+		return &agentcore.ToolResult{IsError: true, Content: fmt.Sprintf("glob error: %v", err)}, nil
 	}
 
 	if len(matches) == 0 {
-		return &codingagent.ToolResult{Content: "no matches found"}, nil
+		return &agentcore.ToolResult{Content: "no matches found"}, nil
 	}
 
-	return &codingagent.ToolResult{Content: strings.Join(matches, "\n"), Details: matches}, nil
+	return &agentcore.ToolResult{Content: strings.Join(matches, "\n"), Details: matches}, nil
 }
 
 type GrepTool struct {
 	workspace string
 }
 
-func NewGrepTool(workspace string) codingagent.Tool {
+func NewGrepTool(workspace string) agentcore.Tool {
 	return &GrepTool{workspace: workspace}
 }
 
@@ -97,14 +97,14 @@ func (t *GrepTool) ParamSchema() map[string]any {
 	}
 }
 
-func (t *GrepTool) Execute(_ context.Context, params map[string]any) (*codingagent.ToolResult, error) {
+func (t *GrepTool) Execute(_ context.Context, params map[string]any) (*agentcore.ToolResult, error) {
 	rawPattern, ok := params["pattern"]
 	if !ok {
-		return &codingagent.ToolResult{IsError: true, Content: "missing 'pattern' parameter"}, nil
+		return &agentcore.ToolResult{IsError: true, Content: "missing 'pattern' parameter"}, nil
 	}
 	pattern, ok := rawPattern.(string)
 	if !ok {
-		return &codingagent.ToolResult{IsError: true, Content: "'pattern' must be a string"}, nil
+		return &agentcore.ToolResult{IsError: true, Content: "'pattern' must be a string"}, nil
 	}
 
 	rawPath, _ := params["path"].(string)
@@ -150,12 +150,12 @@ func (t *GrepTool) Execute(_ context.Context, params map[string]any) (*codingage
 		return nil
 	})
 	if err != nil {
-		return &codingagent.ToolResult{IsError: true, Content: fmt.Sprintf("grep error: %v", err)}, nil
+		return &agentcore.ToolResult{IsError: true, Content: fmt.Sprintf("grep error: %v", err)}, nil
 	}
 
 	if len(results) == 0 {
-		return &codingagent.ToolResult{Content: "no matches found"}, nil
+		return &agentcore.ToolResult{Content: "no matches found"}, nil
 	}
 
-	return &codingagent.ToolResult{Content: strings.Join(results, "\n"), Details: results}, nil
+	return &agentcore.ToolResult{Content: strings.Join(results, "\n"), Details: results}, nil
 }

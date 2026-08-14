@@ -1,4 +1,4 @@
-package codingagent
+package agentcore
 
 import (
 	"context"
@@ -291,6 +291,8 @@ func (a *Agent) Prompt(ctx context.Context, input string) error {
 				// reasoning_content 与 content 都累积到 assistantMsg，供下一轮回传给 DeepSeek
 				if evt.ReasoningContent != "" {
 					assistantMsg.ReasoningContent += evt.ReasoningContent
+					// 推理内容也以增量事件推送（DeepSeek 等模型可能只有 reasoning 无 content）
+					a.emit(AgentEvent{Type: EventMessageUpdate, Turn: turn, Message: &AgentMessage{Role: RoleAssistant, ReasoningContent: evt.ReasoningContent}})
 				}
 				if evt.Content != "" {
 					assistantMsg.Content += evt.Content
@@ -377,7 +379,9 @@ func (a *Agent) Prompt(ctx context.Context, input string) error {
 			}
 
 			// 完全空内容：注入短提示后继续，避免直接结束又空转耗轮次
-			trulyEmpty := assistantMsg == nil || (assistantMsg.Content == "" && len(assistantMsg.ToolCalls) == 0)
+			// 注意：DeepSeek 等推理模型可能只有 reasoning_content 而无 content，
+			// 此时 ReasoningContent 非空即为有效输出，不应视为空响应。
+			trulyEmpty := assistantMsg == nil || (assistantMsg.Content == "" && assistantMsg.ReasoningContent == "" && len(assistantMsg.ToolCalls) == 0)
 			if trulyEmpty {
 				emptyResponseCount++
 				a.emitLog("turn %d: empty response count=%d", turn, emptyResponseCount)
@@ -392,6 +396,19 @@ func (a *Agent) Prompt(ctx context.Context, input string) error {
 				a.messages = append(a.messages, &AgentMessage{
 					Role:    RoleSystem,
 					Content: "上一轮未返回有效内容。请直接使用工具（优先 grep/read_file 定位）或给出最终答案，不要空回复。",
+				})
+				a.emit(AgentEvent{Type: EventTurnEnd, Turn: turn})
+				a.mu.Unlock()
+				cancel()
+				continue
+			}
+
+			// 仅有推理内容、无正式 content：模型只思考未作答，注入提示要求输出结论。
+			if assistantMsg.Content == "" && assistantMsg.ReasoningContent != "" {
+				a.emitLog("turn %d: reasoning-only response, prompting for final answer", turn)
+				a.messages = append(a.messages, &AgentMessage{
+					Role:    RoleSystem,
+					Content: "你已经完成了思考（reasoning），现在请直接输出最终结论给用户，不要重复思考过程，使用正常语言回答。",
 				})
 				a.emit(AgentEvent{Type: EventTurnEnd, Turn: turn})
 				a.mu.Unlock()

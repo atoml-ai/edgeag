@@ -1,4 +1,4 @@
-package codingagent
+package agentcore
 
 // EventType 事件类型
 type EventType string

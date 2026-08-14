@@ -1,4 +1,4 @@
-package codingagent
+package agentcore
 
 // Role 表示消息角色
 type Role string

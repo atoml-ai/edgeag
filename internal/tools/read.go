@@ -6,14 +6,14 @@ import (
 	"os"
 	"strings"
 
-	"edgeag/internal/codingagent"
+	"edgeag/pkg/agentcore"
 )
 
 type ReadFileTool struct {
 	workspace string
 }
 
-func NewReadFileTool(workspace string) codingagent.Tool {
+func NewReadFileTool(workspace string) agentcore.Tool {
 	return &ReadFileTool{workspace: workspace}
 }
 
@@ -34,14 +34,14 @@ func (t *ReadFileTool) ParamSchema() map[string]any {
 	}
 }
 
-func (t *ReadFileTool) Execute(_ context.Context, params map[string]any) (*codingagent.ToolResult, error) {
+func (t *ReadFileTool) Execute(_ context.Context, params map[string]any) (*agentcore.ToolResult, error) {
 	rawPath, ok := params["path"]
 	if !ok {
-		return &codingagent.ToolResult{IsError: true, Content: "missing 'path' parameter"}, nil
+		return &agentcore.ToolResult{IsError: true, Content: "missing 'path' parameter"}, nil
 	}
 	path, ok := rawPath.(string)
 	if !ok {
-		return &codingagent.ToolResult{IsError: true, Content: "'path' must be a string"}, nil
+		return &agentcore.ToolResult{IsError: true, Content: "'path' must be a string"}, nil
 	}
 
 	path = normalizePath(t.workspace, path)
@@ -49,19 +49,19 @@ func (t *ReadFileTool) Execute(_ context.Context, params map[string]any) (*codin
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return &codingagent.ToolResult{IsError: true, Content: fmt.Sprintf("file not found: %s", path)}, nil
+			return &agentcore.ToolResult{IsError: true, Content: fmt.Sprintf("file not found: %s", path)}, nil
 		}
-		return &codingagent.ToolResult{IsError: true, Content: err.Error()}, nil
+		return &agentcore.ToolResult{IsError: true, Content: err.Error()}, nil
 	}
 
-	return &codingagent.ToolResult{Content: string(data)}, nil
+	return &agentcore.ToolResult{Content: string(data)}, nil
 }
 
 type ListDirTool struct {
 	workspace string
 }
 
-func NewListDirTool(workspace string) codingagent.Tool {
+func NewListDirTool(workspace string) agentcore.Tool {
 	return &ListDirTool{workspace: workspace}
 }
 
@@ -82,14 +82,14 @@ func (t *ListDirTool) ParamSchema() map[string]any {
 	}
 }
 
-func (t *ListDirTool) Execute(_ context.Context, params map[string]any) (*codingagent.ToolResult, error) {
+func (t *ListDirTool) Execute(_ context.Context, params map[string]any) (*agentcore.ToolResult, error) {
 	rawPath, ok := params["path"]
 	if !ok {
-		return &codingagent.ToolResult{IsError: true, Content: "missing 'path' parameter"}, nil
+		return &agentcore.ToolResult{IsError: true, Content: "missing 'path' parameter"}, nil
 	}
 	path, ok := rawPath.(string)
 	if !ok {
-		return &codingagent.ToolResult{IsError: true, Content: "'path' must be a string"}, nil
+		return &agentcore.ToolResult{IsError: true, Content: "'path' must be a string"}, nil
 	}
 
 	path = normalizePath(t.workspace, path)
@@ -97,9 +97,9 @@ func (t *ListDirTool) Execute(_ context.Context, params map[string]any) (*coding
 	entries, err := os.ReadDir(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return &codingagent.ToolResult{IsError: true, Content: fmt.Sprintf("directory not found: %s", path)}, nil
+			return &agentcore.ToolResult{IsError: true, Content: fmt.Sprintf("directory not found: %s", path)}, nil
 		}
-		return &codingagent.ToolResult{IsError: true, Content: err.Error()}, nil
+		return &agentcore.ToolResult{IsError: true, Content: err.Error()}, nil
 	}
 
 	var names []string
@@ -111,5 +111,5 @@ func (t *ListDirTool) Execute(_ context.Context, params map[string]any) (*coding
 		names = append(names, e.Name()+suffix)
 	}
 
-	return &codingagent.ToolResult{Content: strings.Join(names, "\n"), Details: names}, nil
+	return &agentcore.ToolResult{Content: strings.Join(names, "\n"), Details: names}, nil
 }

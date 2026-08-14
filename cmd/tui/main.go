@@ -15,7 +15,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
-	"edgeag/internal/codingagent"
+	"edgeag/pkg/agentcore"
 	"edgeag/internal/config"
 	"edgeag/internal/tools"
 	"edgeag/internal/workspace"
@@ -395,11 +395,11 @@ type model struct {
 	configManager *config.Manager // 配置持久化
 
 	// direct 模式 Agent 组件
-	agent     *codingagent.Agent
-	backend   *codingagent.HTTPBackend
-	confirmCh <-chan codingagent.ConfirmRequest
-	resultCh  chan<- codingagent.ConfirmResult
-	events    chan codingagent.AgentEvent
+	agent     *agentcore.Agent
+	backend   *agentcore.HTTPBackend
+	confirmCh <-chan agentcore.ConfirmRequest
+	resultCh  chan<- agentcore.ConfirmResult
+	events    chan agentcore.AgentEvent
 
 	// UI 状态
 	lines       []line
@@ -416,7 +416,7 @@ type model struct {
 		backend string
 		model   string
 	}
-	proxyMeta  *codingagent.ProxyExecutionMeta // ProxyClaw 流水线执行元数据（标准 LLM 后端为 nil）
+	proxyMeta  *agentcore.ProxyExecutionMeta // ProxyClaw 流水线执行元数据（标准 LLM 后端为 nil）
 	confirmReq *permissionPrompt
 	confirmBuf string
 
@@ -532,7 +532,7 @@ func (m *model) initDirectAgent() {
 		m.addLine(fmt.Sprintf("Warning: cannot create workspace: %v", err), "error")
 	}
 
-	backend := codingagent.NewHTTPBackend(codingagent.HTTPBackendConfig{
+	backend := agentcore.NewHTTPBackend(agentcore.HTTPBackendConfig{
 		BaseURL: m.config.proxyclawURL,
 		Token:   m.config.token,
 		Model:   m.config.model,
@@ -543,14 +543,14 @@ func (m *model) initDirectAgent() {
 	m.backend = backend
 
 	registry := tools.NewToolRegistry(m.config.workspace)
-	policy := codingagent.NewPermissionPolicy([]string{"write", "edit", "bash"})
+	policy := agentcore.NewPermissionPolicy([]string{"write", "edit", "bash"})
 
-	opts := codingagent.AgentOptions{
+	opts := agentcore.AgentOptions{
 		MaxTurns: m.config.maxTurns,
 		Model:    m.config.model,
 	}
-	runtime := &codingagent.RuntimeConfig{Timeout: 10 * time.Minute}
-	agent := codingagent.NewAgent(backend, registry, opts, policy, runtime)
+	runtime := &agentcore.RuntimeConfig{Timeout: 10 * time.Minute}
+	agent := agentcore.NewAgent(backend, registry, opts, policy, runtime)
 
 	if m.config.allowWrite && m.config.edition == "personal" {
 		agent.SetAutoDeny(false)
@@ -571,7 +571,7 @@ func (m *model) initDirectAgent() {
 }
 
 // loadWorkspaceContext 加载工作目录上下文（复用 handler 逻辑）
-func loadWorkspaceContext(workspacePath string) *codingagent.WorkspaceContext {
+func loadWorkspaceContext(workspacePath string) *agentcore.WorkspaceContext {
 	absPath, err := filepath.Abs(workspacePath)
 	if err != nil {
 		return nil
@@ -582,7 +582,7 @@ func loadWorkspaceContext(workspacePath string) *codingagent.WorkspaceContext {
 		return nil
 	}
 
-	ctx := &codingagent.WorkspaceContext{
+	ctx := &agentcore.WorkspaceContext{
 		Path: absPath,
 		Name: filepath.Base(absPath),
 	}
@@ -1026,7 +1026,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			Logf("tool", "INFO", "permission result: id=%s answer=%s approved=%v trust=%v",
 				m.confirmReq.confirmID, answer, approved, trust)
 			if m.mode == modeDirect {
-				m.resultCh <- codingagent.ConfirmResult{
+				m.resultCh <- agentcore.ConfirmResult{
 					ID:        m.confirmReq.confirmID,
 					Approved:  approved,
 					TrustTool: trust,
@@ -1075,9 +1075,9 @@ func (m model) sendDirectPrompt(prompt string) (tea.Model, tea.Cmd) {
 	return m, tickCmd()
 }
 
-func (m *model) handleAgentInternalEvent(evt codingagent.AgentEvent) {
+func (m *model) handleAgentInternalEvent(evt agentcore.AgentEvent) {
 	switch evt.Type {
-	case codingagent.EventAgentStart:
+	case agentcore.EventAgentStart:
 		if evt.RouteInfo != nil {
 			m.lastRoute.backend = evt.RouteInfo.Backend
 			m.lastRoute.model = evt.RouteInfo.Model
@@ -1087,7 +1087,7 @@ func (m *model) handleAgentInternalEvent(evt codingagent.AgentEvent) {
 		routeTag := formatRouteTag(m.lastRoute.backend, m.lastRoute.model)
 		m.addLine("Agent thinking...  "+routeTag, "info")
 
-	case codingagent.EventAgentEnd:
+	case agentcore.EventAgentEnd:
 		Agentf("agent end")
 		m.running = false
 		m.paused = true
@@ -1139,7 +1139,7 @@ func (m *model) handleAgentInternalEvent(evt codingagent.AgentEvent) {
 			m.addLine("Done. (session paused — type your next task, /resume to continue, or /new to start fresh)", "info")
 		}
 
-	case codingagent.EventMessageUpdate:
+	case agentcore.EventMessageUpdate:
 		if evt.Message != nil && evt.Message.Content != "" {
 			if len(m.lines) > 0 && m.lines[len(m.lines)-1].style == "ai" {
 				m.lines[len(m.lines)-1].text += evt.Message.Content
@@ -1148,13 +1148,13 @@ func (m *model) handleAgentInternalEvent(evt codingagent.AgentEvent) {
 			}
 		}
 
-	case codingagent.EventToolExecutionStart:
+	case agentcore.EventToolExecutionStart:
 		if evt.ToolCall != nil {
 			Logf("tool", "INFO", "tool call: %s %s", evt.ToolCall.ToolName, evt.ToolCall.Input)
 			m.addLine(fmt.Sprintf("  [tool] %s %s", evt.ToolCall.ToolName, evt.ToolCall.Input), "tool")
 		}
 
-	case codingagent.EventToolExecutionEnd:
+	case agentcore.EventToolExecutionEnd:
 		if evt.ToolResult != nil {
 			content := evt.ToolResult.Content
 			if len(content) > 200 {
@@ -1171,11 +1171,11 @@ func (m *model) handleAgentInternalEvent(evt codingagent.AgentEvent) {
 			m.addLine(fmt.Sprintf("[%s] %s", toolName, content), style)
 		}
 
-	case codingagent.EventToolPermissionDenied:
+	case agentcore.EventToolPermissionDenied:
 		Logf("error", "WARN", "tool denied: %s", evt.Error)
 		m.addLine(fmt.Sprintf("  [denied] %s", evt.Error), "error")
 
-	case codingagent.EventError:
+	case agentcore.EventError:
 		Logf("error", "ERROR", "agent error: %s", evt.Error)
 		m.running = false
 		m.paused = true
@@ -1197,12 +1197,12 @@ func (m *model) handleAgentInternalEvent(evt codingagent.AgentEvent) {
 		}
 		m.addLine("(session paused — type your next task, /resume to continue, or /new to start fresh)", "warn")
 
-	case codingagent.EventLog:
+	case agentcore.EventLog:
 		if evt.Message != nil {
 			Logf("debug", "DEBUG", "%s", evt.Message.Content)
 		}
 
-	case codingagent.EventProxyMeta:
+	case agentcore.EventProxyMeta:
 		if evt.ProxyMeta != nil {
 			// 合并：SSE 元数据事件会携带完整信息，覆盖 header 阶段的不完整数据
 			if m.proxyMeta != nil {
@@ -2266,7 +2266,7 @@ func formatRouteTag(backend, model string) string {
 
 // mergeProxyMeta 合并两次 ProxyClaw 元数据（header 阶段 → SSE 元数据事件阶段）。
 // SSE 事件携带更完整的信息，非零值覆盖旧值。
-func mergeProxyMeta(dst, src *codingagent.ProxyExecutionMeta) {
+func mergeProxyMeta(dst, src *agentcore.ProxyExecutionMeta) {
 	if src.Mode != "" {
 		dst.Mode = src.Mode
 	}
@@ -3065,7 +3065,7 @@ type tickMsg time.Time
 type scrollMsg struct{} // 新消息到达时触发滚动
 
 type agentEventMsg struct {
-	evt codingagent.AgentEvent
+	evt agentcore.AgentEvent
 }
 
 type permissionRequestMsg struct {

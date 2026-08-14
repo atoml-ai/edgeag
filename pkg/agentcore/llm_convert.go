@@ -1,4 +1,4 @@
-package codingagent
+package agentcore
 
 // toolsToLLMDefs 将工具列表转换为LLM工具定义
 func toolsToLLMDefs(tools []Tool) []LLMToolDef {

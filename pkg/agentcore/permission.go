@@ -1,4 +1,4 @@
-package codingagent
+package agentcore
 
 import (
 	"sort"
