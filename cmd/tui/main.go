@@ -15,10 +15,10 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
-	"edgeag/pkg/agentcore"
-	"edgeag/internal/config"
-	"edgeag/internal/tools"
-	"edgeag/internal/workspace"
+	"github.com/atoml-ai/edgeag/pkg/agentcore"
+	"github.com/atoml-ai/edgeag/internal/config"
+	"github.com/atoml-ai/edgeag/internal/tools"
+	"github.com/atoml-ai/edgeag/internal/workspace"
 )
 
 // 运行模式

@@ -11,7 +11,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"edgeag/internal/workspace"
+	"github.com/atoml-ai/edgeag/internal/workspace"
 )
 
 func init() {

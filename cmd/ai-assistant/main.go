@@ -5,9 +5,9 @@ import (
 	"os"
 	"strings"
 
-	"edgeag/internal/config"
-	"edgeag/internal/handler"
-	"edgeag/internal/workspace"
+	"github.com/atoml-ai/edgeag/internal/config"
+	"github.com/atoml-ai/edgeag/internal/handler"
+	"github.com/atoml-ai/edgeag/internal/workspace"
 
 	"github.com/gin-gonic/gin"
 )

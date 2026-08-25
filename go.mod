@@ -1,4 +1,4 @@
-module edgeag
+module github.com/atoml-ai/edgeag
 
 go 1.25.0
 

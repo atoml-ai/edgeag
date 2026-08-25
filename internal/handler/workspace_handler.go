@@ -6,7 +6,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"edgeag/internal/workspace"
+	"github.com/atoml-ai/edgeag/internal/workspace"
 )
 
 // WorkspaceHandler 工作目录 HTTP 处理器

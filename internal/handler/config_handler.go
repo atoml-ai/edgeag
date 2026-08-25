@@ -5,7 +5,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"edgeag/internal/config"
+	"github.com/atoml-ai/edgeag/internal/config"
 )
 
 // ConfigHandler 配置 HTTP 处理器

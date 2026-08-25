@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"edgeag/pkg/agentcore"
+	"github.com/atoml-ai/edgeag/pkg/agentcore"
 )
 
 type BashTool struct {

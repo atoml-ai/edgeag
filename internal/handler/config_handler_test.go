@@ -11,7 +11,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"edgeag/internal/config"
+	"github.com/atoml-ai/edgeag/internal/config"
 )
 
 func TestConfigHandler_GetConfig(t *testing.T) {

@@ -6,7 +6,7 @@ import (
 	"os"
 	"strings"
 
-	"edgeag/pkg/agentcore"
+	"github.com/atoml-ai/edgeag/pkg/agentcore"
 )
 
 type WriteFileTool struct {

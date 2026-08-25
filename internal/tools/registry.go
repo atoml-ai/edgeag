@@ -3,7 +3,7 @@ package tools
 import (
 	"time"
 
-	"edgeag/pkg/agentcore"
+	"github.com/atoml-ai/edgeag/pkg/agentcore"
 )
 
 // RegistryOptions 工具注册表选项

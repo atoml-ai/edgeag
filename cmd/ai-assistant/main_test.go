@@ -3,7 +3,7 @@ package main
 import (
 	"testing"
 
-	"edgeag/internal/config"
+	"github.com/atoml-ai/edgeag/internal/config"
 
 	"github.com/gin-gonic/gin"
 )
