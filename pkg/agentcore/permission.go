@@ -163,7 +163,7 @@ func (h *PermissionHook) BeforeToolCall(info ToolCallInfo) *ToolCallDecision {
 	if autoDeny {
 		return &ToolCallDecision{
 			Block:  true,
-			Reason: "远程模式下写工具默认拒绝，可通过 server.allow_write_tools 配置放开",
+			Reason: "远程模式（无会话确认通道）下需确认工具默认拒绝，经许可通道批准后可重试",
 		}
 	}
 
